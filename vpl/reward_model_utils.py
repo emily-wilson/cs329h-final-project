@@ -1,15 +1,27 @@
 import torch.nn as nn
 import torch
+import torch.nn.functional as F
+from utils.data_utils import MAX_LENGTH, SAMPLE_RATE
 
-def load_data():
-    from datasets import Audio, load_dataset
+class PairEncoder(nn.Module):
+    """
+    Model to encode pairs of accepted and rejected responses
+    """
 
-    pairs = load_dataset(
-        "datapointai/text-to-speech-human-preferences-315k",
-        "pairs",
-        split="train",
-        token=True,
-    )
+    def __init__(self, hidden_dim, output_dim, max_length=MAX_LENGTH, sample_rate=SAMPLE_RATE):
+        super(PairEncoder, self).__init__()
+
+        self._model = nn.Sequential(
+            nn.Linear(2 * embed_dim, hidden_dim),
+            nn.LeakyReLU(0.2),
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.LeakyReLU(0.2),
+            nn.Linear(hidden_dim, output_dim),
+        )
+
+    def forward(self, e_c, e_r):
+        x = torch.cat([e_c, e_r], dim=1)
+        return self._model(x)
 
 
 class Decoder(nn.Module):
@@ -37,8 +49,8 @@ class RewardModel(nn.Module):
         decoder_embed_dim,
         hidden_dim,
         latent_dim,
-        llm_encoder,
         llm_contexts_encoder,
+        feature_extractor,
         fixed_contexts=False,
         fixed_llm_embeddings=False,
         use_causal_lm=False,
@@ -47,8 +59,8 @@ class RewardModel(nn.Module):
         concat_chosen_rejected=False
     ):
         super(RewardModel, self).__init__()
-        self.llm_encoder = llm_encoder
         self.llm_contexts_encoder = llm_contexts_encoder
+        self.feature_extractor = feature_extractor
         self.pair_encoder = PairEncoder(encoder_embed_dim, hidden_dim, latent_dim)
         self.sequence_encoder = SequenceEncoder(latent_dim, latent_dim)
         self.decoder = Decoder(decoder_embed_dim + latent_dim, hidden_dim)
@@ -71,7 +83,13 @@ class RewardModel(nn.Module):
         return self.sequence_encoder(sequences, seq_start_end)
 
     def decode(self):
-        pass
+        return self.decoder(e_c, e_r, z)
+
+    def reparameterization(self, mean, std):
+        epsilon = torch.randn_like(std).to(mean.device)  # sampling epsilon
+        z = mean + std * epsilon                         # reparameterization trick
+        z = F.normalize(z, p=2, dim=-1) * math.sqrt(z.shape[-1])
+        return z
 
     def forward(
         self,
@@ -98,7 +116,7 @@ class RewardModel(nn.Module):
 class RewardTrainer(Trainer):
     def compute_loss(self, model, inputs, return_outputs=False):
         batch_size = inputs["input_ids_chosen"].shape[0]
-        embeddings = model.tokenizer(
+        embeddings = model.feature_extractor(
             inputs["input_ids_chosen"] + inputs["input_ids_rejected"]
         )
 

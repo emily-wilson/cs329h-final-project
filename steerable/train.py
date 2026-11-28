@@ -1,10 +1,9 @@
 from pathlib import Path
 
-from transformers import TrainingArguments
-from steerable.steerable_utils import SteerablePluralismModel, SteerablePluralismTrainer
-from qwen_tts import Qwen3TTSTokenizer
 from datasets import load_dataset
-from utils.data_utils import get_dataset_with_context, DataCollator
+from transformers import TrainingArguments, Wav2Vec2FeatureExtractor
+from steerable.steerable_utils import SteerablePluralismModel, SteerablePluralismTrainer
+from utils.data_utils import DataCollator, MAX_LENGTH
 
 import modal
 import wandb
@@ -23,21 +22,43 @@ image = (
     .add_local_dir(ROOT / "utils", remote_path="/root/utils")
 )
 
-@app.function(gpu="t4", image=image, secrets=[modal.Secret.from_name("wandb"), modal.Secret.from_name("huggingface-secret")]) 
+@app.function(
+        gpu="t4",
+        image=image,
+        secrets=[modal.Secret.from_name("wandb"), modal.Secret.from_name("huggingface-secret")],
+        timeout=7200,
+        ephemeral_disk=1000 * 1024,
+        memory=32768
+    ) 
 def run_training():
     wandb.init()
-    tokenizer = Qwen3TTSTokenizer.from_pretrained(
-        "Qwen/Qwen3-TTS-Tokenizer-12Hz",
-        device_map="cuda:0",
-    )
+    
+    print("constructing feature extractor")
+    feature_extractor = Wav2Vec2FeatureExtractor(sampling_rate=16_000, padding_value=-1)
 
-    dataset = get_dataset_with_context()
+    print("loading dataset")
+    dataset = load_dataset(
+        "emilymcf/tts-human-preferences-joined-with-audios",
+        split="train",
+        token=True,
+        num_proc=24
+    )
     split_dataset = dataset.train_test_split(test_size=0.1, seed=42)
 
     train_dataset = split_dataset["train"]
     eval_dataset = split_dataset["test"]
 
-    steerable_model = SteerablePluralismModel(tokenizer=tokenizer, input_dim=5000, hidden_dim=100)
+    print("building dataset partition")
+    df_by_annotator = train_dataset.to_polars()
+    print("partitioning")
+    df_by_annotator = df_by_annotator.partition_by("annotator", as_dict=True)
+
+    steerable_model = SteerablePluralismModel(
+        feature_extractor=feature_extractor,
+        max_length=MAX_LENGTH,
+        sample_rate=16_000,
+        hidden_dim=100
+    )
 
     args = TrainingArguments(
         # other args and kwargs here
@@ -54,11 +75,12 @@ def run_training():
         train_dataset=train_dataset,
         eval_dataset=eval_dataset,
         data_collator=DataCollator(
-            tokenizer=tokenizer,
-            max_length=5000
+            max_length=5000,
+            df_by_annotator=df_by_annotator
         )
     )
 
+    print("training :)")
     trainer.train()
 
 if __name__ == "__main__":
