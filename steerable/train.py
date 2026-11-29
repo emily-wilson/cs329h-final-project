@@ -3,7 +3,7 @@ from pathlib import Path
 from datasets import load_dataset
 from transformers import TrainingArguments, Wav2Vec2FeatureExtractor
 from steerable.steerable_utils import SteerablePluralismModel, SteerablePluralismTrainer
-from utils.data_utils import DataCollator, MAX_LENGTH
+from utils.data_utils import DataCollator, MAX_LENGTH, get_dataset_with_context
 
 import modal
 import wandb
@@ -36,22 +36,35 @@ def run_training():
     print("constructing feature extractor")
     feature_extractor = Wav2Vec2FeatureExtractor(sampling_rate=16_000, padding_value=-1)
 
-    print("loading dataset")
-    dataset = load_dataset(
-        "emilymcf/tts-human-preferences-joined-with-audios",
+    print("loading audio dataset")
+    audio = load_dataset(
+        "datapointai/text-to-speech-human-preferences-315k",
+        "audio",
         split="train",
         token=True,
-        num_proc=24
+        columns=["audio_key", "audio", "sample_rate"]
     )
+
+    print("casting audio column")
+    audio.cast_column("audio", Audio(sampling_rate=16_000))
+
+    print("adding audio durations")
+    durations = [
+        librosa.get_duration(y=x["array"], sr=x["sampling_rate"]) for x in audio["audio"]
+    ]
+    audio = audio.add_column("duration", durations)
+
+    print("filtering audios by duration")
+    audio = audio.filter(lambda a: a["duration"] <= MAX_LENGTH)
+    audio_df = audio.to_polars()
+    audio_df = audio_df.partition_by("audio_key", as_dict=True)
+    
+    print("loading dataset")
+    responses = get_dataset_with_context()
     split_dataset = dataset.train_test_split(test_size=0.1, seed=42)
 
     train_dataset = split_dataset["train"]
     eval_dataset = split_dataset["test"]
-
-    print("building dataset partition")
-    df_by_annotator = train_dataset.to_polars()
-    print("partitioning")
-    df_by_annotator = df_by_annotator.partition_by("annotator", as_dict=True)
 
     steerable_model = SteerablePluralismModel(
         feature_extractor=feature_extractor,
@@ -76,7 +89,7 @@ def run_training():
         eval_dataset=eval_dataset,
         data_collator=DataCollator(
             max_length=5000,
-            df_by_annotator=df_by_annotator
+            audios_df=audio_df
         )
     )
 
