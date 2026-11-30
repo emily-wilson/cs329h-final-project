@@ -1,4 +1,4 @@
-from datasets import load_dataset, Audio
+from datasets import load_dataset, Audio, Dataset
 from typing import Union, Optional
 from transformers.utils import PaddingStrategy
 import random
@@ -9,6 +9,8 @@ from torch.nn.utils.rnn import pad_sequence
 import librosa
 import modal
 import polars as pl
+import soundfile as sf
+import io
 
 from pathlib import Path
 
@@ -36,25 +38,34 @@ def prefix_dict_items(obj: dict, prefix: str):
 class DataCollator:
     audios_df: pl.DataFrame
     padding: Union[bool, str, PaddingStrategy] = True
-    max_length: Optional[int] = None
     pad_to_multiple_of: Optional[int] = None
-    padding_value: int = -1
+    padding_value: int = 0
     num_contexts: int = 2
+
+    def __get_audio_array(self, audio_key):
+        audio_obj = self.audios_df[(audio_key[0],)]
+        audio, _ = sf.read(io.BytesIO(audio_obj["audio"][0]["bytes"]), dtype='float32')
+        audio = torch.tensor(librosa.resample(audio, orig_sr=audio_obj["sample_rate"][0], target_sr=SAMPLE_RATE))
+
+        return audio
 
     def __get_contexts(self, feature):
         all_chosen_contexts = feature["context_chosen_audio_keys"]
         all_rejected_contexts = feature["context_rejected_audio_keys"]
 
-        all_chosen_contexts = all_chosen_contexts.filter(lambda x: x != feature["audio_a_key"] and x != feature["audio_b_key"])
-        all_rejected_contexts = all_rejected_contexts.filter(lambda x: x != feature["audio_a_key"] and x != feature["audio_b_key"])
+        all_chosen_contexts = [x for x in all_chosen_contexts if x != feature["audio_a_key"] and x != feature["audio_b_key"]]
+        all_rejected_contexts = [x for x in all_rejected_contexts if x != feature["audio_a_key"] and x != feature["audio_b_key"]]
 
         if len(all_chosen_contexts) < self.num_contexts or len(all_rejected_contexts) < self.num_contexts:
-            return None
+            return None, None
     
         chosen_contexts = random.sample(all_chosen_contexts, self.num_contexts)
         rejected_contexts = random.sample(all_rejected_contexts, self.num_contexts)
+
+        chosen_audios = [self.__get_audio_array(key) for key in chosen_contexts]
+        rejected_audios = [self.__get_audio_array(key) for key in rejected_contexts]
         
-        return chosen_contexts, rejected_contexts
+        return chosen_audios, rejected_audios
     
     def __call__(self, features):
         batch = {}
@@ -65,44 +76,27 @@ class DataCollator:
         contexts_chosen = []
         contexts_rejected = []
         for feature in features:
-            chosen_audio = self.audios_df((["chosen_audio_key"],))
-            rejected_audio = self.audios_df((feature["rejected_audio_key"],))
-            
-            audios_chosen.append(chosen_audio.get_all_samples().data.flatten())
-            audios_rejected.append(rejected_audio.get_all_samples().data.flatten())
+            chosen_audio = self.__get_audio_array(feature["chosen_audio_key"])
+            rejected_audio = self.__get_audio_array(feature["rejected_audio_key"])
+
+            audios_chosen.append(chosen_audio)
+            audios_rejected.append(rejected_audio)
 
             chosen_contexts, rejected_contexts = self.__get_contexts(feature)
             contexts_chosen.append(chosen_contexts)
             contexts_rejected.append(rejected_contexts)
 
-        print(audios_chosen[0])
-        input_ids = pad_sequence(
-            [*audios_chosen, *audios_rejected],
-            batch_first=True,
-            padding_value=self.padding_value
-        ).to(torch.float32)
-        tensor_len = input_ids.shape[1]
-        input_ids = input_ids.reshape((2, len(features), tensor_len))
-
-        print(f"chosen contexts shape: {contexts_chosen[0].shape}")
-        context_ids = pad_sequence(
-            [
-                *contexts_chosen,
-                *contexts_rejected
-            ],
-            batch_first=True,
-            padding_value=self.padding_value
-        ).to(torch.float32)
-        context_tensor_len = context_ids.shape[1]
-        context_ids = context_ids.reshape((2, len(features), self.num_contexts, context_tensor_len))
+        audios_chosen = [audios_chosen[i] for i in range(len(audios_chosen)) if contexts_chosen[i] is not None]
+        audios_rejected = [audios_rejected[i] for i in range(len(audios_rejected)) if contexts_rejected[i] is not None]
+        contexts_chosen = [contexts_chosen[i] for i in range(len(contexts_chosen)) if contexts_chosen[i] is not None]
+        contexts_rejected = [contexts_rejected[i] for i in range(len(contexts_rejected)) if contexts_rejected[i] is not None]
 
         return {
-            "chosen_input_ids": input_ids[0],
-            "rejected_input_ids": input_ids[1],
-            "context_ids_chosen": context_ids[0],
-            "context_ids_rejected": context_ids[1],
-            ## This is pretty hacky but I think most datasets generally all use the same sampling rate
-            "sr": audio[0]["sample_rate"]
+            "chosen_input_ids": audios_chosen,
+            "rejected_input_ids": audios_rejected,
+            "context_ids_chosen": contexts_chosen,
+            "context_ids_rejected": contexts_rejected,
+            "sr": SAMPLE_RATE
         }
 
 def build_filled_dataset(split="train"):
@@ -134,6 +128,9 @@ def build_filled_dataset(split="train"):
 
         audio_a_key = pair["audio_a_key"]
         audio_b_key = pair["audio_b_key"]
+        if (audio_a_key,) not in audio_df or (audio_b_key,) not in audio_df:
+            print("missing audio")
+            return None
 
         return {
             "pair_key": sample["pair_key"],
@@ -152,13 +149,17 @@ def build_filled_dataset(split="train"):
     print("pushing dataset to hub")
     responses.push_to_hub("emilymcf/tts-human-preferences-joined")
 
-def get_dataset_with_context(num_contexts = 2, split="train"):
+def get_dataset_with_context(audio_keys: set[str], num_contexts = 2, split="train"):
     responses = load_dataset(
         "emilymcf/tts-human-preferences-joined",
         split=split,
         token=True,
         num_proc=4
     )
+
+    def filter_response(x):
+        return x["audio_a_key"][0] in audio_keys and x["audio_b_key"][0] in audio_keys
+    responses = responses.filter(filter_response)
 
     responses_df = responses.to_polars()
     def fill_audios(df, chosen):
@@ -182,7 +183,8 @@ def get_dataset_with_context(num_contexts = 2, split="train"):
 
     responses_df = [process_annotator(a) for a in responses_df]
 
-    return pl.concat(responses_df)
+    return Dataset.from_polars(pl.concat(responses_df))
+
 
 @app.function(
         image=image,

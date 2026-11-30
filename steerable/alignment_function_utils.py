@@ -10,4 +10,4 @@ class BaseAlignmentFunction(nn.Module):
     def forward(self, sample_attributes, context_attributes):
         f_sample = self._sample_model(sample_attributes)
         f_context = self._context_model(context_attributes)
-        return torch.linalg.norm(f_sample - f_context)
+        return torch.linalg.norm(f_sample - f_context, dim=1)

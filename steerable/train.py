@@ -1,6 +1,6 @@
 from pathlib import Path
 
-from datasets import load_dataset
+from datasets import load_dataset, Audio
 from transformers import TrainingArguments, Wav2Vec2FeatureExtractor
 from steerable.steerable_utils import SteerablePluralismModel, SteerablePluralismTrainer
 from utils.data_utils import DataCollator, MAX_LENGTH, get_dataset_with_context
@@ -28,7 +28,7 @@ image = (
         secrets=[modal.Secret.from_name("wandb"), modal.Secret.from_name("huggingface-secret")],
         timeout=7200,
         ephemeral_disk=1000 * 1024,
-        memory=32768
+        memory=64768
     ) 
 def run_training():
     wandb.init()
@@ -42,30 +42,28 @@ def run_training():
         "audio",
         split="train",
         token=True,
-        columns=["audio_key", "audio", "sample_rate"]
+        columns=["audio_key", "audio", "sample_rate", "duration_seconds"],
+        num_proc=4
     )
+    print("filtering audios by duration")
+    audio = audio.filter(lambda a: a["duration_seconds"] <= MAX_LENGTH)
 
     print("casting audio column")
     audio.cast_column("audio", Audio(sampling_rate=16_000))
 
-    print("adding audio durations")
-    durations = [
-        librosa.get_duration(y=x["array"], sr=x["sampling_rate"]) for x in audio["audio"]
-    ]
-    audio = audio.add_column("duration", durations)
+    audio_keys = set([a["audio_key"] for a in audio if a["duration_seconds"] <= MAX_LENGTH])
 
-    print("filtering audios by duration")
-    audio = audio.filter(lambda a: a["duration"] <= MAX_LENGTH)
     audio_df = audio.to_polars()
     audio_df = audio_df.partition_by("audio_key", as_dict=True)
     
     print("loading dataset")
-    responses = get_dataset_with_context()
+    dataset = get_dataset_with_context(audio_keys)
     split_dataset = dataset.train_test_split(test_size=0.1, seed=42)
 
     train_dataset = split_dataset["train"]
     eval_dataset = split_dataset["test"]
 
+    print("constructing models and trainer")
     steerable_model = SteerablePluralismModel(
         feature_extractor=feature_extractor,
         max_length=MAX_LENGTH,
@@ -88,7 +86,6 @@ def run_training():
         train_dataset=train_dataset,
         eval_dataset=eval_dataset,
         data_collator=DataCollator(
-            max_length=5000,
             audios_df=audio_df
         )
     )
