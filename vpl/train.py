@@ -34,21 +34,37 @@ def train_reward_model():
         
     feature_extractor = Wav2Vec2FeatureExtractor(sampling_rate=16_000, padding_value=-1)
 
-    dataset = load_dataset(
-        "emilymcf/tts-human-preferences-joined-with-audios",
-        split=split,
+    print("loading audio dataset")
+    audio = load_dataset(
+        "datapointai/text-to-speech-human-preferences-315k",
+        "audio",
+        split="train",
         token=True,
-        num_proc=24
+        columns=["audio_key", "audio", "sample_rate", "duration_seconds"],
+        num_proc=4
     )
+    print("filtering audios by duration")
+    audio = audio.filter(lambda a: a["duration_seconds"] <= MAX_LENGTH)
+
+    print("casting audio column")
+    audio.cast_column("audio", Audio(sampling_rate=16_000))
+
+    audio_keys = set([a["audio_key"] for a in audio if a["duration_seconds"] <= MAX_LENGTH])
+
+    audio_df = audio.to_polars()
+    audio_df = audio_df.partition_by("audio_key", as_dict=True)
+    
+    dataset = get_dataset_with_context()
     split_dataset = dataset.train_test_split(test_size=0.1, seed=42)
 
     train_dataset = split_dataset["train"]
     eval_dataset = split_dataset["test"]
 
-    df_by_annotator = train_dataset.to_polars()
-    df_by_annotator = df_by_annotator.partition_by("annotator", as_dict=True)
-
-    reward_model = RewardModel
+    reward_model = RewardModel(
+        max_length=MAX_LENGTH,
+        sample_rate=16_000,
+        hidden_dim=100
+    )
 
     args = TrainingArguments(
         # other args and kwargs here
@@ -56,5 +72,22 @@ def train_reward_model():
         run_name="initial run",  # name of the W&B run (optional)
         logging_steps=1,  # how often to log to W&B
         remove_unused_columns=False,
-        num_train_epochs=2
+        num_train_epochs=2,
+        eval_steps=5,
+        eval_strategy="steps",
+        eval_on_start=True
     )
+
+    trainer = RewardTrainer(
+        model=reward_model,
+        args=args,
+        train_dataset=train_dataset,
+        eval_dataset=eval_dataset,
+        data_collator=DataCollator(
+            audios_df=audio_df,
+            feature_extractor=feature_extractor
+        ),
+        compute_metrics=compute_metrics
+    )
+
+    trainer.train()

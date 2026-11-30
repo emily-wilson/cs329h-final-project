@@ -93,14 +93,14 @@ class RewardModel(nn.Module):
 
     def forward(
         self,
-        target_chosen,
-        target_rejected,
-        context_chosen,
-        context_rejected,
-        seq_start_end
+        chosen_input_ids,
+        rejected_input_ids,
+        context_ids_chosen,
+        context_ids_rejected,
+        sr
     ):
         pair_embed = self.encode_pair(context_chosen, context_rejected)
-        mean, log_var = self.encode_sequence(pair_embed, seq_start_end)
+        mean, log_var = self.encode_sequence(pair_embed)
 
         mean = torch.clamp(mean, -1, 1)
         log_var = torch.clamp(log_var, -1, 1)
@@ -143,15 +143,11 @@ class RewardTrainer(Trainer):
             ).hidden_states[-1]
 
             contexts_embeddings_rejected = sum_embeddings / num_of_none_padding_tokens_rejected
-        seq_start_end = inputs["seq_start_end"]
-        user_type = torch.tensor(inputs["user_type"]).to(device).bfloat16()
         rewards_chosen, rewards_rejected, mean, log_var, z = model(
             embeddings_chosen,
             embeddings_rejected,
             contexts_embeddings_chosen,
             contexts_embeddings_rejected,
-            seq_start_end,
-            user_type,
             ground_truth_user_vector=False,  # todo: set to True for debug usage
         )
 

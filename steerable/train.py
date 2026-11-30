@@ -4,6 +4,7 @@ from datasets import load_dataset, Audio
 from transformers import TrainingArguments, Wav2Vec2FeatureExtractor
 from steerable.steerable_utils import SteerablePluralismModel, SteerablePluralismTrainer
 from utils.data_utils import DataCollator, MAX_LENGTH, get_dataset_with_context
+from utils.metric_utils import compute_metrics
 
 import modal
 import wandb
@@ -65,7 +66,6 @@ def run_training():
 
     print("constructing models and trainer")
     steerable_model = SteerablePluralismModel(
-        feature_extractor=feature_extractor,
         max_length=MAX_LENGTH,
         sample_rate=16_000,
         hidden_dim=100
@@ -75,9 +75,13 @@ def run_training():
         # other args and kwargs here
         report_to="wandb",  # enable logging to W&B
         run_name="initial run",  # name of the W&B run (optional)
-        logging_steps=1,  # how often to log to W&B
+        logging_steps=5,  # how often to log to W&B
         remove_unused_columns=False,
-        num_train_epochs=2
+        num_train_epochs=2,
+        eval_steps=5,
+        eval_strategy="steps",
+        eval_on_start=True,
+        do_eval=True
     )
 
     trainer = SteerablePluralismTrainer(
@@ -86,12 +90,15 @@ def run_training():
         train_dataset=train_dataset,
         eval_dataset=eval_dataset,
         data_collator=DataCollator(
-            audios_df=audio_df
-        )
+            audios_df=audio_df,
+            feature_extractor=feature_extractor
+        ),
+        compute_metrics=compute_metrics
     )
 
     print("training :)")
-    trainer.train()
+    trainer.evaluate()
+    # trainer.train()
 
 if __name__ == "__main__":
     run_training()

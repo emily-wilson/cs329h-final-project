@@ -11,30 +11,31 @@ device = "cuda:0" if torch.cuda.is_available() else "cpu"
 
 ## This model is trained to correctly choose between n options
 class SteerablePluralismModel(nn.Module):
-    def __init__(self, feature_extractor, max_length, sample_rate, hidden_dim):
+    def __init__(self, max_length, sample_rate, hidden_dim):
         super(SteerablePluralismModel, self).__init__()
         self.input_dim = int(max_length) * sample_rate
         self.hidden_dim = hidden_dim
         
         self.emotion_vector_model = EmotionAttributeDecoder(self.input_dim, self.hidden_dim)
         self.alignment_function = BaseAlignmentFunction(NUM_EMOTION_ATTRS)
-        self.feature_extractor = feature_extractor
         
     def forward(
         self,
-        options,
-        context_chosen,
-        context_rejected
+        chosen_input_ids,
+        rejected_input_ids,
+        context_ids_chosen,
+        context_ids_rejected,
+        sr
     ):
-        B = context_chosen.shape[0]
+        B = context_ids_chosen.shape[0]
 
         fns = []
         for b in range(B):
           ## Right now this only considers the chosen examples, should we incorporate the rejected examples also?
-          context_attr_vectors = torch.stack([self.emotion_vector_model(chosen) for chosen in context_chosen[b]]).to(device)
+          context_attr_vectors = torch.stack([self.emotion_vector_model(chosen) for chosen in context_ids_chosen[b]]).to(device)
           z = torch.mean(context_attr_vectors, dim=0)
           
-          options_attr_vectors = torch.stack([self.emotion_vector_model(item) for item in options[b]])
+          options_attr_vectors = torch.stack([self.emotion_vector_model(chosen_input_ids[b]), self.emotion_vector_model(rejected_input_ids[b])])
           fn = self.alignment_function(options_attr_vectors, torch.stack([z, z]))
           fns.append(fn)
         
@@ -57,65 +58,10 @@ class SteerablePluralismTrainer(Trainer):
         input_ids_chosen = inputs["chosen_input_ids"]
         input_ids_rejected = inputs["rejected_input_ids"]
 
-        n_samples = len(input_ids_chosen)
-    
         context_ids_chosen = inputs["context_ids_chosen"]
         context_ids_rejected = inputs["context_ids_rejected"]
 
-        chosen_input_np = [a.cpu().numpy() for a in input_ids_chosen]
-        rejected_input_np = [a.cpu().numpy() for a in input_ids_rejected]
-
-        embeddings_chosen = model.feature_extractor(
-            chosen_input_np,
-            sampling_rate=SAMPLE_RATE,
-            pad_to_multiple_of=int(MAX_LENGTH*SAMPLE_RATE),
-            max_length=MAX_LENGTH,
-            padding=True,
-            return_tensors="pt"
-        )["input_values"].to(device)
-        embeddings_rejected = model.feature_extractor(
-            rejected_input_np,
-            sampling_rate=SAMPLE_RATE,
-            pad_to_multiple_of=int(MAX_LENGTH*SAMPLE_RATE),
-            max_length=MAX_LENGTH,
-            padding=True,
-            return_tensors="pt"
-        )["input_values"].to(device)
-
-        options = torch.stack([embeddings_chosen, embeddings_rejected], dim=1)
-
-        n_contexts = len(context_ids_chosen)
-        context_chosen_np = [[a.cpu().numpy() for a in c] for c in context_ids_chosen]
-        context_rejected_np = [[a.cpu().numpy() for a in c] for c in context_ids_rejected]
-
-        context_embeddings_chosen = []
-        context_embeddings_rejected = []
-        for i in range(len(context_chosen_np)):
-            context_embeddings_chosen.append(
-                model.feature_extractor(
-                    context_chosen_np[i],
-                    sampling_rate=SAMPLE_RATE,
-                    max_length=MAX_LENGTH,
-                    pad_to_multiple_of=int(MAX_LENGTH*SAMPLE_RATE),
-                    padding=True,
-                    return_tensors="pt"
-                )["input_values"].to(device)
-            )
-            context_embeddings_rejected.append(
-                model.feature_extractor(
-                    context_rejected_np[i],
-                    sampling_rate=SAMPLE_RATE,
-                    max_length=MAX_LENGTH,
-                    pad_to_multiple_of=int(MAX_LENGTH*SAMPLE_RATE),
-                    padding=True,
-                    return_tensors="pt"
-                )["input_values"].to(device)
-            )
-        
-        context_embeddings_chosen = torch.stack(context_embeddings_chosen)
-        context_embeddings_rejected = torch.stack(context_embeddings_rejected)
-
-        fns = model(options, context_embeddings_chosen, context_embeddings_rejected)
+        fns = model(input_ids_chosen, input_ids_rejected, context_ids_chosen, context_ids_rejected, sr=inputs["sr"])
         
         return torch.sum(fns[:, 1] - fns[:, 0])
 

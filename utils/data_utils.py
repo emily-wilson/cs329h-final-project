@@ -1,6 +1,7 @@
 from datasets import load_dataset, Audio, Dataset
 from typing import Union, Optional
 from transformers.utils import PaddingStrategy
+from transformers import Wav2Vec2FeatureExtractor
 import random
 from dataclasses import dataclass
 import torch
@@ -17,6 +18,8 @@ from pathlib import Path
 MAX_LENGTH = 15.0
 SAMPLE_RATE = 16_000
 ROOT = Path(__file__).resolve().parent.parent
+
+device = "cuda:0" if torch.cuda.is_available() else "cpu"
 
 app = modal.App("dataset-processing")
 image = (
@@ -37,6 +40,7 @@ def prefix_dict_items(obj: dict, prefix: str):
 @dataclass
 class DataCollator:
     audios_df: pl.DataFrame
+    feature_extractor: Wav2Vec2FeatureExtractor
     padding: Union[bool, str, PaddingStrategy] = True
     pad_to_multiple_of: Optional[int] = None
     padding_value: int = 0
@@ -91,11 +95,62 @@ class DataCollator:
         contexts_chosen = [contexts_chosen[i] for i in range(len(contexts_chosen)) if contexts_chosen[i] is not None]
         contexts_rejected = [contexts_rejected[i] for i in range(len(contexts_rejected)) if contexts_rejected[i] is not None]
 
+        chosen_input_np = [a.cpu().numpy() for a in audios_chosen]
+        rejected_input_np = [a.cpu().numpy() for a in audios_rejected]
+
+        embeddings_chosen = self.feature_extractor(
+            chosen_input_np,
+            sampling_rate=SAMPLE_RATE,
+            pad_to_multiple_of=int(MAX_LENGTH*SAMPLE_RATE),
+            max_length=MAX_LENGTH,
+            padding=True,
+            return_tensors="pt"
+        )["input_values"]
+        embeddings_rejected = self.feature_extractor(
+            rejected_input_np,
+            sampling_rate=SAMPLE_RATE,
+            pad_to_multiple_of=int(MAX_LENGTH*SAMPLE_RATE),
+            max_length=MAX_LENGTH,
+            padding=True,
+            return_tensors="pt"
+        )["input_values"]
+
+        n_contexts = len(contexts_chosen)
+        context_chosen_np = [[a.cpu().numpy() for a in c] for c in contexts_chosen]
+        context_rejected_np = [[a.cpu().numpy() for a in c] for c in contexts_rejected]
+
+        context_embeddings_chosen = []
+        context_embeddings_rejected = []
+        for i in range(len(context_chosen_np)):
+            context_embeddings_chosen.append(
+                self.feature_extractor(
+                    context_chosen_np[i],
+                    sampling_rate=SAMPLE_RATE,
+                    max_length=MAX_LENGTH,
+                    pad_to_multiple_of=int(MAX_LENGTH*SAMPLE_RATE),
+                    padding=True,
+                    return_tensors="pt"
+                )["input_values"]
+            )
+            context_embeddings_rejected.append(
+                self.feature_extractor(
+                    context_rejected_np[i],
+                    sampling_rate=SAMPLE_RATE,
+                    max_length=MAX_LENGTH,
+                    pad_to_multiple_of=int(MAX_LENGTH*SAMPLE_RATE),
+                    padding=True,
+                    return_tensors="pt"
+                )["input_values"]
+            )
+        
+        context_embeddings_chosen = torch.stack(context_embeddings_chosen)
+        context_embeddings_rejected = torch.stack(context_embeddings_rejected)
+
         return {
-            "chosen_input_ids": audios_chosen,
-            "rejected_input_ids": audios_rejected,
-            "context_ids_chosen": contexts_chosen,
-            "context_ids_rejected": contexts_rejected,
+            "chosen_input_ids": embeddings_chosen,
+            "rejected_input_ids": embeddings_rejected,
+            "context_ids_chosen": context_embeddings_chosen,
+            "context_ids_rejected": context_embeddings_rejected,
             "sr": SAMPLE_RATE
         }
 
