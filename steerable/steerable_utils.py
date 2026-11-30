@@ -4,7 +4,10 @@ from transformers import Trainer
 from steerable.emotion_vector_utils import EmotionAttributeDecoder, NUM_EMOTION_ATTRS
 from steerable.alignment_function_utils import BaseAlignmentFunction
 import random
+from utils.data_utils import SAMPLE_RATE, MAX_LENGTH
 import numpy as np
+
+device = "cuda:0" if torch.cuda.is_available() else "cpu"
 
 ## This model is trained to correctly choose between n options
 class SteerablePluralismModel(nn.Module):
@@ -30,7 +33,6 @@ class SteerablePluralismModel(nn.Module):
           ## Right now this only considers the chosen examples, should we incorporate the rejected examples also?
           context_attr_vectors = torch.stack([self.emotion_vector_model(chosen) for chosen in context_chosen[b]]).to(device)
           z = torch.mean(context_attr_vectors, dim=0)
-          print(f"z ({z.shape}): {z}")
           
           options_attr_vectors = torch.stack([self.emotion_vector_model(item) for item in options[b]])
           fn = self.alignment_function(options_attr_vectors, torch.stack([z, z]))
@@ -60,8 +62,8 @@ class SteerablePluralismTrainer(Trainer):
         context_ids_chosen = inputs["context_ids_chosen"]
         context_ids_rejected = inputs["context_ids_rejected"]
 
-        chosen_input_np = [a.numpy() for a in input_ids_chosen]
-        rejected_input_np = [a.numpy() for a in input_ids_rejected]
+        chosen_input_np = [a.cpu().numpy() for a in input_ids_chosen]
+        rejected_input_np = [a.cpu().numpy() for a in input_ids_rejected]
 
         embeddings_chosen = model.feature_extractor(
             chosen_input_np,
@@ -83,8 +85,8 @@ class SteerablePluralismTrainer(Trainer):
         options = torch.stack([embeddings_chosen, embeddings_rejected], dim=1)
 
         n_contexts = len(context_ids_chosen)
-        context_chosen_np = [[a.detach().cpu().numpy() for a in c] for c in context_ids_chosen]
-        context_rejected_np = [[a.detach().cpu().numpy() for a in c] for c in context_ids_rejected]
+        context_chosen_np = [[a.cpu().numpy() for a in c] for c in context_ids_chosen]
+        context_rejected_np = [[a.cpu().numpy() for a in c] for c in context_ids_rejected]
 
         context_embeddings_chosen = []
         context_embeddings_rejected = []
@@ -115,7 +117,7 @@ class SteerablePluralismTrainer(Trainer):
 
         fns = model(options, context_embeddings_chosen, context_embeddings_rejected)
         
-        return self.accuracy(fns[:, 0], fns[:, 1])
+        return torch.sum(fns[:, 1] - fns[:, 0])
 
 
 
