@@ -1,9 +1,11 @@
 from pathlib import Path
 import modal
-from transformers import TrainingArguments, Wav2Vec2FeatureExtractor
-from datasets import load_dataset
-from utils.data_utils import get_dataset_with_context, DataCollator, MAX_LENGTH
-
+from transformers import TrainingArguments, Wav2Vec2FeatureExtractor, AutoModelForAudioClassification
+from datasets import load_dataset, Audio
+from utils.data_utils import get_dataset_with_context, DataCollator, MAX_LENGTH, SAMPLE_RATE
+import wandb
+from vpl.reward_model_utils import RewardModel, RewardTrainer
+from utils.metric_utils import compute_metrics
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -13,7 +15,7 @@ image = (
     modal.Image.debian_slim()
     .apt_install("ffmpeg")
     .pip_install_from_requirements(str(ROOT / "requirements.txt"))
-        .add_local_dir(ROOT / "vpl", remote_path="/root/steerable")
+        .add_local_dir(ROOT / "vpl", remote_path="/root/vpl")
         .add_local_dir(ROOT / "utils", remote_path="/root/utils")
 )
 
@@ -32,7 +34,11 @@ def train_reward_model():
     ## some training code implementation is also from https://github.com/WEIRDLabUW/vpl_llm. This is the implementation of the VPL paper cited in the report.
     wandb.init()
         
-    feature_extractor = Wav2Vec2FeatureExtractor(sampling_rate=16_000, padding_value=-1)
+    feature_extractor = Wav2Vec2FeatureExtractor(
+        sampling_rate=16_000,
+        padding_value=0,
+        return_attention_mask=True
+    )
 
     print("loading audio dataset")
     audio = load_dataset(
@@ -54,16 +60,22 @@ def train_reward_model():
     audio_df = audio.to_polars()
     audio_df = audio_df.partition_by("audio_key", as_dict=True)
     
-    dataset = get_dataset_with_context()
+    dataset = get_dataset_with_context(audio_keys)
     split_dataset = dataset.train_test_split(test_size=0.1, seed=42)
 
     train_dataset = split_dataset["train"]
     eval_dataset = split_dataset["test"]
 
+    audio_encoder = AutoModelForAudioClassification.from_pretrained("facebook/wav2vec2-base-960h")
+    contexts_audio_encoder = AutoModelForAudioClassification.from_pretrained("facebook/wav2vec2-base-960h")
+
     reward_model = RewardModel(
-        max_length=MAX_LENGTH,
-        sample_rate=16_000,
-        hidden_dim=100
+        encoder_embed_dim=int(MAX_LENGTH*SAMPLE_RATE),
+        decoder_embed_dim=int(MAX_LENGTH*SAMPLE_RATE),
+        hidden_dim=100,
+        latent_dim=100,
+        audio_encoder=audio_encoder,
+        contexts_encoder=contexts_audio_encoder
     )
 
     args = TrainingArguments(
@@ -75,7 +87,7 @@ def train_reward_model():
         num_train_epochs=2,
         eval_steps=5,
         eval_strategy="steps",
-        eval_on_start=True
+        # eval_on_start=True
     )
 
     trainer = RewardTrainer(
@@ -85,7 +97,9 @@ def train_reward_model():
         eval_dataset=eval_dataset,
         data_collator=DataCollator(
             audios_df=audio_df,
-            feature_extractor=feature_extractor
+            feature_extractor=feature_extractor,
+            use_emotion2vec=False,
+            pad_only=True
         ),
         compute_metrics=compute_metrics
     )

@@ -5,6 +5,8 @@ from transformers import TrainingArguments, Wav2Vec2FeatureExtractor
 from steerable.steerable_utils import SteerablePluralismModel, SteerablePluralismTrainer
 from utils.data_utils import DataCollator, MAX_LENGTH, get_dataset_with_context
 from utils.metric_utils import compute_metrics
+from modelscope.pipelines import pipeline
+from modelscope.utils.constant import Tasks
 
 import modal
 import wandb
@@ -23,6 +25,15 @@ image = (
     .add_local_dir(ROOT / "utils", remote_path="/root/utils")
 )
 
+def get_feature_extractor(use_emotion2vec: bool = True):
+    if not use_emotion2vec:
+        return Wav2Vec2FeatureExtractor(sampling_rate=16_000, padding_value=-1)
+
+    return pipeline(
+        task=Tasks.emotion_recognition,
+        model="iic/emotion2vec_plus_large"
+    )
+
 @app.function(
         gpu="t4",
         image=image,
@@ -32,10 +43,13 @@ image = (
         memory=64768
     ) 
 def run_training():
+    run_config = {
+        "tokenizer": "emotion2vec",
+    }
     wandb.init()
     
     print("constructing feature extractor")
-    feature_extractor = Wav2Vec2FeatureExtractor(sampling_rate=16_000, padding_value=-1)
+    feature_extractor = get_feature_extractor()
 
     print("loading audio dataset")
     audio = load_dataset(
@@ -91,14 +105,15 @@ def run_training():
         eval_dataset=eval_dataset,
         data_collator=DataCollator(
             audios_df=audio_df,
-            feature_extractor=feature_extractor
+            feature_extractor=feature_extractor,
+            use_emotion2vec=True
         ),
         compute_metrics=compute_metrics
     )
 
     print("training :)")
-    trainer.evaluate()
-    # trainer.train()
+    # trainer.evaluate()
+    trainer.train()
 
 if __name__ == "__main__":
     run_training()

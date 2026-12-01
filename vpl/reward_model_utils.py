@@ -2,13 +2,15 @@ import torch.nn as nn
 import torch
 import torch.nn.functional as F
 from utils.data_utils import MAX_LENGTH, SAMPLE_RATE
+from transformers import Trainer
+import math
 
 class PairEncoder(nn.Module):
     """
     Model to encode pairs of accepted and rejected responses
     """
 
-    def __init__(self, hidden_dim, output_dim, max_length=MAX_LENGTH, sample_rate=SAMPLE_RATE):
+    def __init__(self, embed_dim, hidden_dim, output_dim, max_length=MAX_LENGTH, sample_rate=SAMPLE_RATE):
         super(PairEncoder, self).__init__()
 
         self._model = nn.Sequential(
@@ -42,6 +44,46 @@ class Decoder(nn.Module):
         rr = self._model(xr)
         return rc, rr
 
+class SequenceEncoder(nn.Module):
+    """
+    Model to encode sequence of responses
+    """
+
+    def __init__(self, input_dim, latent_dim):
+        super(SequenceEncoder, self).__init__()
+        self.input_dim = input_dim
+        self.latent_dim = latent_dim
+
+        self.linear = nn.Identity()
+        self.w_q = nn.Linear(input_dim, input_dim)
+        self.w_k = nn.Linear(input_dim, input_dim)
+        self.w_v = nn.Linear(input_dim, input_dim)
+        self.mean_layer = nn.Linear(input_dim, latent_dim)
+        self.log_var_layer = nn.Linear(input_dim, latent_dim)
+        self.layer_norm = nn.Identity()     # nn.LayerNorm(latent_dim)
+
+    def forward(
+        self, sequences, seq_start_end
+    ):  # (C_1+C_2+...+C_n, D), [(0, C_1), (C_1, C_1+C_2), ..., (C_1+...+C_n-1, C_1+...+C_n)]
+        outputs = []
+        for _, (start, end) in enumerate(seq_start_end):
+            context = sequences[start:end]  # C_i x D
+            q = self.w_q(context)
+            k = self.w_k(context)
+            attention_scores = torch.matmul(
+                q, k.transpose(0, 1)
+            )
+            attention_scores = attention_scores / (context.shape[-1] ** 0.5)
+            attention_weights = F.softmax(attention_scores, dim=-1)  # C_i x C_i
+            weighted_values = torch.matmul(attention_weights, self.w_v(context))  # C_i x D
+            output = torch.mean(weighted_values, dim=0)  # D
+            outputs.append(output)
+        outputs = torch.stack(outputs, dim=0)  # n x D
+
+        mean = self.layer_norm(self.mean_layer(outputs))
+        log_var = self.layer_norm(self.log_var_layer(outputs))
+        return mean, log_var
+
 class RewardModel(nn.Module):
     def __init__(
         self,
@@ -49,8 +91,8 @@ class RewardModel(nn.Module):
         decoder_embed_dim,
         hidden_dim,
         latent_dim,
-        llm_contexts_encoder,
-        feature_extractor,
+        audio_encoder,
+        contexts_encoder,
         fixed_contexts=False,
         fixed_llm_embeddings=False,
         use_causal_lm=False,
@@ -59,8 +101,8 @@ class RewardModel(nn.Module):
         concat_chosen_rejected=False
     ):
         super(RewardModel, self).__init__()
-        self.llm_contexts_encoder = llm_contexts_encoder
-        self.feature_extractor = feature_extractor
+        self.audio_encoder = audio_encoder
+        self.contexts_encoder = contexts_encoder
         self.pair_encoder = PairEncoder(encoder_embed_dim, hidden_dim, latent_dim)
         self.sequence_encoder = SequenceEncoder(latent_dim, latent_dim)
         self.decoder = Decoder(decoder_embed_dim + latent_dim, hidden_dim)
@@ -77,12 +119,13 @@ class RewardModel(nn.Module):
         self.saved_embeddings.uniform_(-1, 1)
 
     def encode_pair(self, context_chosen, context_rejected):
-        return self.pair_encoder(e_c, e_r)
+        print(f"ec shape: {context_chosen.shape}")
+        return self.pair_encoder(context_chosen, context_rejected)
 
     def encode_sequence(self, pair_embeddings, seq_start_end):
-        return self.sequence_encoder(sequences, seq_start_end)
+        return self.sequence_encoder(pair_embeddings, seq_start_end)
 
-    def decode(self):
+    def decode(self, e_c, e_r, z):
         return self.decoder(e_c, e_r, z)
 
     def reparameterization(self, mean, std):
@@ -99,7 +142,8 @@ class RewardModel(nn.Module):
         context_ids_rejected,
         sr
     ):
-        pair_embed = self.encode_pair(context_chosen, context_rejected)
+        print(f"context ids chosen dims: {context_ids_chosen.shape}")
+        pair_embed = self.encode_pair(context_ids_chosen, context_ids_rejected)
         mean, log_var = self.encode_sequence(pair_embed)
 
         mean = torch.clamp(mean, -1, 1)
@@ -109,40 +153,61 @@ class RewardModel(nn.Module):
 
         if not self.training:
             z = mean
-        reward_chosen, reward_rejected = self.decode(target_chosen, target_rejected, z)
+        reward_chosen, reward_rejected = self.decode(chosen_input_ids, rejected_input_ids, z)
 
         return reward_chosen, reward_rejected, mean, log_var, z
 
 class RewardTrainer(Trainer):
-    def compute_loss(self, model, inputs, return_outputs=False):
-        batch_size = inputs["input_ids_chosen"].shape[0]
-        embeddings = model.feature_extractor(
-            inputs["input_ids_chosen"] + inputs["input_ids_rejected"]
-        )
+    def get_context_embeddings(self, model, input_ids, attention_mask):
+        last_hidden_state = model.contexts_encoder(
+            input_ids=input_ids,
+            output_hidden_states=True
+        ).hidden_states[-1]
+
+        weights_for_non_padding = attention_mask * torch.arange(
+            start=1, end=last_hidden_state.shape[1] + 1
+        ).unsqueeze(0).to(attention_mask.device).float()
+        sum_embeddings = torch.sum(last_hidden_state * weights_for_non_padding.unsqueeze(-1),
+                                    dim=1)
+        num_of_none_padding_tokens = torch.sum(weights_for_non_padding, dim=-1).unsqueeze(-1)
+        return sum_embeddings / num_of_none_padding_tokens
+
+    def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
+        print(f"chosen ids: {inputs["chosen_input_ids"]}")
+        batch_size = inputs["chosen_input_ids"]
+
+        embeddings = model.audio_encoder(
+            input_values=torch.concatenate(
+                [
+                    inputs["chosen_input_ids"],
+                    inputs["rejected_input_ids"],
+                ],
+                dim=0,
+            ),
+            attention_mask=torch.concatenate(
+                [
+                    inputs["attention_mask_chosen"],
+                    inputs["attention_mask_rejected"],
+                ],
+                dim=0,
+            ),
+        )[0]
+        embeddings_chosen = embeddings[:batch_size]
+        embeddings_rejected = embeddings[batch_size:]
 
         embeddings_chosen = embeddings[:batch_size]
         embeddings_rejected = embeddings[batch_size:]
 
-        context_input_ids_chosen = inputs["contexts_input_ids_chosen"]
-        token_length_chosen = torch.eq(input_ids_chosen,
-                                        model.llm_contexts_encoder.config.pad_token_id).int().argmax(-1) - 1
-        input_ids_rejected = inputs["contexts_input_ids_rejected"]
-        token_length_rejected = torch.eq(input_ids_rejected,
-                                            model.llm_contexts_encoder.config.pad_token_id).int().argmax(-1) - 1
+        input_ids_chosen = inputs["contexts_ids_chosen"]
+        ## TODO: make sure padding returns attention mask or make attention mask
+        attention_mask_chosen = inputs["contexts_attention_mask_chosen"]
+        input_ids_rejected = inputs["contexts_ids_rejected"]
+        attention_mask_rejected = inputs["contexts_attention_mask_rejected"]
 
         with torch.no_grad():
-            last_hidden_state_chosen = model.llm_contexts_encoder(
-                input_ids=input_ids_chosen,
-                output_hidden_states=True
-            ).hidden_states[-1]
-
-            contexts_embeddings_chosen = sum_embeddings / num_of_none_padding_tokens_chosen
-            last_hidden_state_rejected = model.llm_contexts_encoder(
-                input_ids=input_ids_rejected,
-                output_hidden_states=True
-            ).hidden_states[-1]
-
-            contexts_embeddings_rejected = sum_embeddings / num_of_none_padding_tokens_rejected
+            contexts_embeddings_chosen = self.get_context_embeddings(model, input_ids_chosen, attention_mask_chosen)
+            contexts_embeddings_rejected = self.get_context_embeddings(model, input_ids_rejected, attention_mask_rejected)
+        
         rewards_chosen, rewards_rejected, mean, log_var, z = model(
             embeddings_chosen,
             embeddings_rejected,

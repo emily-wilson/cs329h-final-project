@@ -40,11 +40,13 @@ def prefix_dict_items(obj: dict, prefix: str):
 @dataclass
 class DataCollator:
     audios_df: pl.DataFrame
-    feature_extractor: Wav2Vec2FeatureExtractor
+    feature_extractor: any
     padding: Union[bool, str, PaddingStrategy] = True
     pad_to_multiple_of: Optional[int] = None
     padding_value: int = 0
     num_contexts: int = 2
+    use_emotion2vec: bool = True
+    pad_only: bool = False
 
     def __get_audio_array(self, audio_key):
         audio_obj = self.audios_df[(audio_key[0],)]
@@ -70,6 +72,33 @@ class DataCollator:
         rejected_audios = [self.__get_audio_array(key) for key in rejected_contexts]
         
         return chosen_audios, rejected_audios
+
+    def __extract_emotion2vec_features(self, batched_features):
+        return torch.stack([torch.tensor(f["scores"][:-1]) for f in self.feature_extractor(
+            batched_features,
+            granularity="utterance",
+            extract_embedding=True
+        )])
+
+    def __extract_features(self, batched_features):
+        if self.pad_only:
+            return self.feature_extractor(
+                batched_features,
+                sampling_rate=SAMPLE_RATE,
+                pad_to_multiple_of=int(MAX_LENGTH*SAMPLE_RATE),
+                max_length=MAX_LENGTH,
+                padding=True,
+                return_tensors="pt"
+            )
+
+        return self.feature_extractor(
+            batched_features,
+            sampling_rate=SAMPLE_RATE,
+            pad_to_multiple_of=int(MAX_LENGTH*SAMPLE_RATE),
+            max_length=MAX_LENGTH,
+            padding=True,
+            return_tensors="pt"
+        )
     
     def __call__(self, features):
         batch = {}
@@ -98,22 +127,28 @@ class DataCollator:
         chosen_input_np = [a.cpu().numpy() for a in audios_chosen]
         rejected_input_np = [a.cpu().numpy() for a in audios_rejected]
 
-        embeddings_chosen = self.feature_extractor(
-            chosen_input_np,
-            sampling_rate=SAMPLE_RATE,
-            pad_to_multiple_of=int(MAX_LENGTH*SAMPLE_RATE),
-            max_length=MAX_LENGTH,
-            padding=True,
-            return_tensors="pt"
-        )["input_values"]
-        embeddings_rejected = self.feature_extractor(
-            rejected_input_np,
-            sampling_rate=SAMPLE_RATE,
-            pad_to_multiple_of=int(MAX_LENGTH*SAMPLE_RATE),
-            max_length=MAX_LENGTH,
-            padding=True,
-            return_tensors="pt"
-        )["input_values"]
+        embeddings_chosen = None
+        embeddings_rejected = None
+        attention_mask_chosen = None
+        attention_mask_rejected = None
+        if self.use_emotion2vec:
+            embeddings_chosen = self.__extract_emotion2vec_features(chosen_input_np)
+            embeddings_rejected = self.__extract_emotion2vec_features(rejected_input_np)
+        else:
+            chosen_features = self.__extract_features(chosen_input_np)
+            embeddings_chosen = chosen_features["input_values"]
+            attention_mask_chosen = chosen_features["attention_mask"]
+
+            features_rejected = self.feature_extractor(
+                rejected_input_np,
+                sampling_rate=SAMPLE_RATE,
+                pad_to_multiple_of=int(MAX_LENGTH*SAMPLE_RATE),
+                max_length=MAX_LENGTH,
+                padding=True,
+                return_tensors="pt"
+            )
+            embeddings_rejected = features_rejected["input_values"]
+            attention_mask_rejected = features_rejected["attention_mask"]
 
         n_contexts = len(contexts_chosen)
         context_chosen_np = [[a.cpu().numpy() for a in c] for c in contexts_chosen]
@@ -121,36 +156,58 @@ class DataCollator:
 
         context_embeddings_chosen = []
         context_embeddings_rejected = []
+        context_attention_masks_chosen = []
+        context_attention_masks_rejected = []
         for i in range(len(context_chosen_np)):
-            context_embeddings_chosen.append(
-                self.feature_extractor(
+            if self.use_emotion2vec:
+                context_embeddings_chosen.append(
+                    self.__extract_emotion2vec_features(context_chosen_np[i])
+                )
+                context_embeddings_rejected.append(
+                    self.__extract_emotion2vec_features(context_rejected_np[i])
+                )
+            else:
+                chosen_features = self.feature_extractor(
                     context_chosen_np[i],
                     sampling_rate=SAMPLE_RATE,
                     max_length=MAX_LENGTH,
                     pad_to_multiple_of=int(MAX_LENGTH*SAMPLE_RATE),
                     padding=True,
                     return_tensors="pt"
-                )["input_values"]
-            )
-            context_embeddings_rejected.append(
-                self.feature_extractor(
+                )
+                features_rejected = self.feature_extractor(
                     context_rejected_np[i],
                     sampling_rate=SAMPLE_RATE,
                     max_length=MAX_LENGTH,
                     pad_to_multiple_of=int(MAX_LENGTH*SAMPLE_RATE),
                     padding=True,
                     return_tensors="pt"
-                )["input_values"]
-            )
-        
+                )
+                context_embeddings_chosen.append(
+                    chosen_features["input_values"]
+                )
+                context_attention_masks_chosen.append(chosen_features["attention_mask"])
+                context_embeddings_rejected.append(
+                    features_rejected["input_values"]
+                )
+                context_attention_masks_rejected.append(features_rejected["attention_mask"])
+        print(f"context chosen: {context_embeddings_chosen}")
         context_embeddings_chosen = torch.stack(context_embeddings_chosen)
         context_embeddings_rejected = torch.stack(context_embeddings_rejected)
+
+        if not self.use_emotion2vec:
+            context_attention_masks_chosen = torch.stack(context_attention_masks_chosen)
+            context_attention_masks_rejected = torch.stack(context_attention_masks_rejected)
 
         return {
             "chosen_input_ids": embeddings_chosen,
             "rejected_input_ids": embeddings_rejected,
             "context_ids_chosen": context_embeddings_chosen,
             "context_ids_rejected": context_embeddings_rejected,
+            "attention_mask_chosen": attention_mask_chosen,
+            "attention_mask_rejected": attention_mask_rejected,
+            "contexts_attention_mask_chosen": context_attention_masks_chosen,
+            "contexts_attention_mask_rejected": context_attention_masks_rejected,
             "sr": SAMPLE_RATE
         }
 

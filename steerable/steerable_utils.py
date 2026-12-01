@@ -25,6 +25,10 @@ class SteerablePluralismModel(nn.Module):
         rejected_input_ids,
         context_ids_chosen,
         context_ids_rejected,
+        attention_mask_chosen,
+        attention_mask_rejected,
+        contexts_attention_mask_chosen,
+        contexts_attention_mask_rejected,
         sr
     ):
         B = context_ids_chosen.shape[0]
@@ -32,11 +36,15 @@ class SteerablePluralismModel(nn.Module):
         fns = []
         for b in range(B):
           ## Right now this only considers the chosen examples, should we incorporate the rejected examples also?
-          context_attr_vectors = torch.stack([self.emotion_vector_model(chosen) for chosen in context_ids_chosen[b]]).to(device)
-          z = torch.mean(context_attr_vectors, dim=0)
+        #   context_attr_vectors = torch.stack([self.emotion_vector_model(chosen) for chosen in context_ids_chosen[b]]).to(device)
+          print(f"context shape: {context_ids_chosen[b].shape}")
+          z = torch.mean(context_ids_chosen[b], dim=0)
+          print(z)
           
-          options_attr_vectors = torch.stack([self.emotion_vector_model(chosen_input_ids[b]), self.emotion_vector_model(rejected_input_ids[b])])
-          fn = self.alignment_function(options_attr_vectors, torch.stack([z, z]))
+          options_attr_vectors = torch.stack([chosen_input_ids[b], rejected_input_ids[b]])
+          print(f"options shape: {options_attr_vectors.shape}")
+          fn = torch.cosine_similarity(options_attr_vectors, torch.stack([z, z]))
+          print(f"fn shape: {fn.shape}")
           fns.append(fn)
         
         fns = torch.stack(fns)
