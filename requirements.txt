@@ -18,9 +18,11 @@ cffi==2.1.1
 charset-normalizer==3.5.2
 click==8.5.1
 cloudpickle==3.1.2
+contourpy==1.4.0
 crcmod==1.7
 cryptography==50.0.2
 cwevals==0.0.1b3
+cycler==0.12.1
 datasets==5.0.1
 decorator==5.3.1
 dill==0.4.1
@@ -29,6 +31,7 @@ einops==0.8.2
 fastapi==0.163.1
 filelock==4.2.10
 flatbuffers==25.12.19
+fonttools==4.69.1
 frozenlist==1.8.0
 fsspec==2026.6.0
 funasr==1.4.29
@@ -56,11 +59,13 @@ Jinja2==3.1.6
 jmespath==1.1.0
 joblib==1.6.0
 kaldiio==2.18.1
+kiwisolver==1.5.1
 lazy-loader==0.6
 librosa==1.0.1
 llvmlite==0.50.0
 markdown-it-py==4.2.0
 MarkupSafe==3.0.4
+matplotlib==3.11.2
 mdurl==0.1.2
 modal==1.6.3
 modelscope==1.40.3
@@ -100,6 +105,7 @@ pydantic_core==2.50.4
 pydub==0.25.1
 Pygments==2.21.0
 pynndescent==0.7.0
+pyparsing==3.3.3
 python-dateutil==4.0.0
 python-multipart==0.0.33
 pytz==2026.6
@@ -113,6 +119,7 @@ safehttpx==0.1.7
 safetensors==0.8.0
 scikit-learn==1.9.1
 scipy==1.18.1
+seaborn==0.13.2
 semantic-version==2.10.0
 sentencepiece==0.2.3
 setuptools==84.2.1

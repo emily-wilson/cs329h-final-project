@@ -1,6 +1,6 @@
 from pathlib import Path
 import modal
-from transformers import TrainingArguments, Wav2Vec2FeatureExtractor, AutoModelForAudioClassification
+from transformers import TrainingArguments, Wav2Vec2FeatureExtractor, AutoModelForAudioClassification, AutoProcessor
 from datasets import load_dataset, Audio
 from utils.data_utils import get_dataset_with_context, DataCollator, MAX_LENGTH, SAMPLE_RATE
 import wandb
@@ -39,6 +39,8 @@ def train_reward_model():
         padding_value=0,
         return_attention_mask=True
     )
+
+    processor = AutoProcessor.from_pretrained("facebook/wav2vec2-base-960h")
 
     print("loading audio dataset")
     audio = load_dataset(
@@ -87,7 +89,10 @@ def train_reward_model():
         num_train_epochs=2,
         eval_steps=5,
         eval_strategy="steps",
-        # eval_on_start=True
+        per_device_train_batch_size=4,
+        per_device_eval_batch_size=4,
+        eval_on_start=True,
+        gradient_accumulation_steps=4
     )
 
     trainer = RewardTrainer(
@@ -99,7 +104,8 @@ def train_reward_model():
             audios_df=audio_df,
             feature_extractor=feature_extractor,
             use_emotion2vec=False,
-            pad_only=True
+            # pad_only=True,
+            processor=processor
         ),
         compute_metrics=compute_metrics
     )

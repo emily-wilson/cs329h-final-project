@@ -1,12 +1,12 @@
 from pathlib import Path
 
 from datasets import load_dataset, Audio
-from transformers import TrainingArguments, Wav2Vec2FeatureExtractor
-from steerable.steerable_utils import SteerablePluralismModel, SteerablePluralismTrainer
-from utils.data_utils import DataCollator, MAX_LENGTH, get_dataset_with_context
-from utils.metric_utils import compute_metrics
+from transformers import Wav2Vec2FeatureExtractor
+from utils.data_utils import MAX_LENGTH, get_dataset_with_context, extract_audio_features
 from modelscope.pipelines import pipeline
 from modelscope.utils.constant import Tasks
+from steerable.steerable_utils import get_alignment_scores
+from utils.metric_utils import accuracy
 
 import modal
 import wandb
@@ -20,6 +20,7 @@ app = modal.App("steerable-pluralism")
 image = (
     modal.Image.debian_slim()
     .apt_install("ffmpeg")
+    .env({"MODELSCOPE_LOG_LEVEL": "40"})
     .pip_install_from_requirements(str(ROOT / "requirements.txt"))
     .add_local_dir(ROOT / "steerable", remote_path="/root/steerable")
     .add_local_dir(ROOT / "utils", remote_path="/root/utils")
@@ -31,7 +32,8 @@ def get_feature_extractor(use_emotion2vec: bool = True):
 
     return pipeline(
         task=Tasks.emotion_recognition,
-        model="iic/emotion2vec_plus_large"
+        model="iic/emotion2vec_plus_large",
+        disable_pbar=True 
     )
 
 @app.function(
@@ -45,8 +47,10 @@ def get_feature_extractor(use_emotion2vec: bool = True):
 def run_training():
     run_config = {
         "tokenizer": "emotion2vec",
+        "distance": "cosine_similarity",
+        "n_contexts": "2"
     }
-    wandb.init()
+    wandb.init(config=run_config)
     
     print("constructing feature extractor")
     feature_extractor = get_feature_extractor()
@@ -63,13 +67,12 @@ def run_training():
     print("filtering audios by duration")
     audio = audio.filter(lambda a: a["duration_seconds"] <= MAX_LENGTH)
 
-    print("casting audio column")
-    audio.cast_column("audio", Audio(sampling_rate=16_000))
-
-    audio_keys = set([a["audio_key"] for a in audio if a["duration_seconds"] <= MAX_LENGTH])
+    audio = audio.map(extract_audio_features, remove_columns=["audio"], batched=True, batch_size=16, fn_kwargs={"feature_extractor": feature_extractor})
 
     audio_df = audio.to_polars()
     audio_df = audio_df.partition_by("audio_key", as_dict=True)
+
+    audio_keys = set([a["audio_key"] for a in audio if a["duration_seconds"] <= MAX_LENGTH])
     
     print("loading dataset")
     dataset = get_dataset_with_context(audio_keys)
@@ -78,42 +81,9 @@ def run_training():
     train_dataset = split_dataset["train"]
     eval_dataset = split_dataset["test"]
 
-    print("constructing models and trainer")
-    steerable_model = SteerablePluralismModel(
-        max_length=MAX_LENGTH,
-        sample_rate=16_000,
-        hidden_dim=100
-    )
+    fns = eval_dataset.map(get_alignment_scores, batched=True, batch_size=4, fn_kwargs={"num_contexts": 2, "audio_df": audio_df})
 
-    args = TrainingArguments(
-        # other args and kwargs here
-        report_to="wandb",  # enable logging to W&B
-        run_name="initial run",  # name of the W&B run (optional)
-        logging_steps=5,  # how often to log to W&B
-        remove_unused_columns=False,
-        num_train_epochs=2,
-        eval_steps=5,
-        eval_strategy="steps",
-        eval_on_start=True,
-        do_eval=True
-    )
+    print(f"fns: {fns}")
 
-    trainer = SteerablePluralismTrainer(
-        model=steerable_model,
-        args=args,
-        train_dataset=train_dataset,
-        eval_dataset=eval_dataset,
-        data_collator=DataCollator(
-            audios_df=audio_df,
-            feature_extractor=feature_extractor,
-            use_emotion2vec=True
-        ),
-        compute_metrics=compute_metrics
-    )
-
-    print("training :)")
-    # trainer.evaluate()
-    trainer.train()
-
-if __name__ == "__main__":
-    run_training()
+    acc = accuracy(fns[:, 0], fns[:, 1])
+    print(acc)

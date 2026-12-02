@@ -14,7 +14,7 @@ class PairEncoder(nn.Module):
         super(PairEncoder, self).__init__()
 
         self._model = nn.Sequential(
-            nn.Linear(2 * embed_dim, hidden_dim),
+            nn.Linear(embed_dim, hidden_dim),
             nn.LeakyReLU(0.2),
             nn.Linear(hidden_dim, hidden_dim),
             nn.LeakyReLU(0.2),
@@ -38,6 +38,8 @@ class Decoder(nn.Module):
         )
 
     def forward(self, xc, xr, z):
+        print(f"xc shape: {xc.shape}")
+
         xc = torch.cat([xc, z], dim=1)
         xr = torch.cat([xr, z], dim=1)
         rc = self._model(xc)
@@ -66,10 +68,14 @@ class SequenceEncoder(nn.Module):
         self, sequences, seq_start_end
     ):  # (C_1+C_2+...+C_n, D), [(0, C_1), (C_1, C_1+C_2), ..., (C_1+...+C_n-1, C_1+...+C_n)]
         outputs = []
-        for _, (start, end) in enumerate(seq_start_end):
-            context = sequences[start:end]  # C_i x D
+        print(f"seqeuences shape: {sequences.shape}")
+        print(f"seq start end: {seq_start_end}")
+        for start, end in seq_start_end:
+            context = sequences[start:end].reshape((2, self.input_dim))  # C_i x D
             q = self.w_q(context)
             k = self.w_k(context)
+            print("q shape", q.shape)
+            print("k shape", k.shape)
             attention_scores = torch.matmul(
                 q, k.transpose(0, 1)
             )
@@ -103,7 +109,7 @@ class RewardModel(nn.Module):
         super(RewardModel, self).__init__()
         self.audio_encoder = audio_encoder
         self.contexts_encoder = contexts_encoder
-        self.pair_encoder = PairEncoder(encoder_embed_dim, hidden_dim, latent_dim)
+        self.pair_encoder = PairEncoder(2*encoder_embed_dim, hidden_dim, latent_dim)
         self.sequence_encoder = SequenceEncoder(latent_dim, latent_dim)
         self.decoder = Decoder(decoder_embed_dim + latent_dim, hidden_dim)
 
@@ -126,6 +132,8 @@ class RewardModel(nn.Module):
         return self.sequence_encoder(pair_embeddings, seq_start_end)
 
     def decode(self, e_c, e_r, z):
+        print(f"ec shape: {e_c.shape}")
+        print(f"z shape: {z.shape}")
         return self.decoder(e_c, e_r, z)
 
     def reparameterization(self, mean, std):
@@ -140,11 +148,29 @@ class RewardModel(nn.Module):
         rejected_input_ids,
         context_ids_chosen,
         context_ids_rejected,
+        attention_mask_chosen,
+        attention_mask_rejected,
+        contexts_attention_mask_chosen,
+        contexts_attention_mask_rejected,
+        seq_start_end,
         sr
     ):
+        rewards_chosen = []
+        rewards_rejected = []
+        means = []
+        log_vars = []
+        zs = []
+
+        print(f"contexts chosen shape: {context_ids_chosen.shape}")
+        B, C, len_sample = context_ids_chosen.shape
+        context_ids_chosen = context_ids_chosen.reshape((B*C, len_sample))
+        context_ids_rejected = context_ids_rejected.reshape((B*C, len_sample))
+
         print(f"context ids chosen dims: {context_ids_chosen.shape}")
         pair_embed = self.encode_pair(context_ids_chosen, context_ids_rejected)
-        mean, log_var = self.encode_sequence(pair_embed)
+
+        print(f"pair embed dims: {pair_embed.shape}")
+        mean, log_var = self.encode_sequence(pair_embed, seq_start_end)
 
         mean = torch.clamp(mean, -1, 1)
         log_var = torch.clamp(log_var, -1, 1)
@@ -154,8 +180,14 @@ class RewardModel(nn.Module):
         if not self.training:
             z = mean
         reward_chosen, reward_rejected = self.decode(chosen_input_ids, rejected_input_ids, z)
+        
+        rewards_chosen.append(reward_chosen)
+        rewards_rejected.append(reward_rejected)
+        means.append(mean)
+        log_vars.append(log_var)
+        zs.append(z)
 
-        return reward_chosen, reward_rejected, mean, log_var, z
+        return rewards_chosen, rewards_rejected, means, log_vars, zs
 
 class RewardTrainer(Trainer):
     def get_context_embeddings(self, model, input_ids, attention_mask):
@@ -213,6 +245,7 @@ class RewardTrainer(Trainer):
             embeddings_rejected,
             contexts_embeddings_chosen,
             contexts_embeddings_rejected,
+            seq_start_end=inputs["seq_start_end"],
             ground_truth_user_vector=False,  # todo: set to True for debug usage
         )
 
