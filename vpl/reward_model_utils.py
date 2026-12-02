@@ -146,15 +146,10 @@ class RewardModel(nn.Module):
         contexts_attention_mask_rejected = None,
         sr = SAMPLE_RATE
     ):
-        rewards_chosen = []
-        rewards_rejected = []
-        means = []
-        log_vars = []
-        zs = []
-
-        B, C, len_sample = context_ids_chosen.shape
-        context_ids_chosen = context_ids_chosen.reshape((B*C, len_sample))
-        context_ids_rejected = context_ids_rejected.reshape((B*C, len_sample))
+        if len(context_ids_chosen.shape) == 3:
+            B, C, len_sample = context_ids_chosen.shape
+            context_ids_chosen = context_ids_chosen.reshape((B*C, len_sample))
+            context_ids_rejected = context_ids_rejected.reshape((B*C, len_sample))
 
         pair_embed = self.encode_pair(context_ids_chosen, context_ids_rejected)
 
@@ -168,14 +163,8 @@ class RewardModel(nn.Module):
         if not self.training:
             z = mean
         reward_chosen, reward_rejected = self.decode(chosen_input_ids, rejected_input_ids, z)
-        
-        rewards_chosen.append(reward_chosen)
-        rewards_rejected.append(reward_rejected)
-        means.append(mean)
-        log_vars.append(log_var)
-        zs.append(z)
 
-        return rewards_chosen, rewards_rejected, means, log_vars, zs
+        return reward_chosen, reward_rejected, mean, log_var, z
 
 class RewardTrainer(Trainer):
     @classmethod
@@ -237,11 +226,14 @@ class RewardTrainer(Trainer):
         input_ids_chosen = inputs["context_ids_chosen"]
         B, C, len_sequence = input_ids_chosen.shape
         input_ids_chosen = input_ids_chosen.reshape((B*C, len_sequence))
+
         ## TODO: make sure padding returns attention mask or make attention mask
         attention_mask_chosen = inputs["contexts_attention_mask_chosen"]
         attention_mask_chosen = attention_mask_chosen.reshape((B*C, len_sequence))
+
         input_ids_rejected = inputs["context_ids_rejected"]
         input_ids_rejected = input_ids_rejected.reshape((B*C, len_sequence))
+
         attention_mask_rejected = inputs["contexts_attention_mask_rejected"]
         attention_mask_rejected = attention_mask_rejected.reshape((B*C, len_sequence))
 

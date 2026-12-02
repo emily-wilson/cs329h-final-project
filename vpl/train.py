@@ -78,7 +78,7 @@ def train_reward_model():
     contexts_audio_encoder = AutoModelForAudioClassification.from_pretrained("facebook/wav2vec2-base-960h", num_labels=int(MAX_LENGTH*SAMPLE_RATE), apply_spec_augment=False)
 
     reward_model = RewardModel(
-        encoder_embed_dim=int(MAX_LENGTH*SAMPLE_RATE),
+        encoder_embed_dim=768,
         decoder_embed_dim=int(MAX_LENGTH*SAMPLE_RATE),
         hidden_dim=HIDDEN_DIM,
         latent_dim=100,
