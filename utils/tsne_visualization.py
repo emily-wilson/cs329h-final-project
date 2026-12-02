@@ -1,7 +1,7 @@
 from pathlib import Path
 
 from datasets import load_dataset, Audio
-from utils.data_utils import MAX_LENGTH, get_randomly_sampled_annotators_data, process_data_for_visualization
+from utils.data_utils import MAX_LENGTH, get_responses_for_visualization_dataset, process_data_for_visualization, extract_audio_features
 from modelscope.pipelines import pipeline
 from modelscope.utils.constant import Tasks
 
@@ -24,9 +24,9 @@ image = (
 )
 
 @app.function(
-        gpu="t4",
+        gpu="a10",
         image=image,
-        secrets=[modal.Secret.from_name("wandb"), modal.Secret.from_name("huggingface-secret")],
+        secrets=[modal.Secret.from_name("huggingface-secret")],
         timeout=7200,
         ephemeral_disk=1000 * 1024,
         memory=64768
@@ -48,32 +48,21 @@ def run_visualization():
         num_proc=4
     )
     print("filtering audios by duration")
-    audio = audio.filter(lambda a: a["duration_seconds"] <= MAX_LENGTH)
+    audio = audio.filter(lambda a: a["duration_seconds"] <= MAX_LENGTH, input_columns=["duration_seconds"])
 
-    print("casting audio column")
-    audio.cast_column("audio", Audio(sampling_rate=16_000))
+    audio_keys = set(audio["audio_key"])
+    
+    # print("loading dataset")
+    dataset = get_responses_for_visualization_dataset(audio_keys)
+    # print(dataset)
 
-    audio_keys = set([a["audio_key"] for a in audio if a["duration_seconds"] <= MAX_LENGTH])
+    audio = audio.map(extract_audio_features, batched=True, batch_size=16, remove_columns=["audio"], fn_kwargs={"feature_extractor": feature_extractor})
+    print(audio)
 
     audio_df = audio.to_polars()
     audio_df = audio_df.partition_by("audio_key", as_dict=True)
-    
-    print("loading dataset")
-    dataset = get_randomly_sampled_annotators_data(audio_keys)
 
-    dataset = dataset.map(process_data_for_visualization, batched=True, batch_size=8, fn_kwargs={"feature_extractor": feature_extractor})
+    dataset = dataset.map(process_data_for_visualization, batched=True, batch_size=8, fn_kwargs={"audio_df": audio_df})
     print(dataset)
 
-    tsne = TSNE(n_components=2, perplexity=10)
-
-    x, annotators = dataset["chosen_input_ids"], dataset["annotators"]
-    fit_dataset = tsne.fit(dataset["chosen_input_ids"])
-    plt.figure(figsize=(8, 6))
-    sns.scatterplot(
-        x=fit_dataset[:, 0],
-        y=fit_dataset[:, 1],
-        hue=annotators,
-        palette=sns.color_palette("tab10", as_cmap=False),
-        legend="full",
-        alpha=0.8
-    )
+    dataset.push_to_hub("emilymcf/randomly-sampled-data-for-tsne")

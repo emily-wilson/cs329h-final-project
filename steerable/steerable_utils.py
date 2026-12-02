@@ -10,29 +10,31 @@ def get_alignment_scores(
     features,
     audio_df,
     num_contexts,
+    batch_size
 ):
     features_with_contexts = select_contexts(features, num_contexts)
 
-    # all_audio_keys = [k[0] for k in features["audio_a_key"] + features["audio_b_key"]]
-    # all_audio_keys.extend([k for s in features_with_contexts["context_chosen_audio_keys"] for k in s])
-    # all_audio_keys.extend([k for s in features_with_contexts["context_rejected_audio_keys"] for k in s])
-
-    # audio_keys = set(all_audio_keys)
-    # print("audio keys", audio_keys)
-    # filtered_audio = audio.filter(lambda a: a["audio_key"] in audio_keys)
-
     processed_features = process_data_for_steerable_inference(features_with_contexts, audio_df)
-    print(processed_features)
+
+    context_features_chosen = processed_features["context_features_chosen"]
+    features_chosen = processed_features["chosen_features"]
+    features_rejected = processed_features["rejected_features"]
+
+    if len(features_chosen) != batch_size:
+        return None
 
     fns = []
-    for b in range(len(features)):
+    for b in range(len(features_chosen)):
         ## Right now this only considers the chosen examples, should we incorporate the rejected examples also?
-        z = torch.mean(context_ids_chosen[b], dim=0)
+        z = torch.mean(torch.squeeze(context_features_chosen[b]), dim=0)
 
-        options_attr_vectors = torch.stack([chosen_input_ids[b], rejected_input_ids[b]])
+        options_attr_vectors = torch.stack([torch.squeeze(features_chosen[b]), torch.squeeze(features_rejected[b])])
         fn = torch.cosine_similarity(options_attr_vectors, torch.stack([z, z]))
         fns.append(fn)
 
+    print(fns)
     fns = torch.stack(fns)
-
-    return fns
+    return {
+        "fns_chosen": fns[:, 0],
+        "fns_rejected": fns[:, 1]
+    }

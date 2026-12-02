@@ -15,14 +15,16 @@ image = (
     modal.Image.debian_slim()
     .apt_install("ffmpeg")
     .pip_install_from_requirements(str(ROOT / "requirements.txt"))
-        .add_local_dir(ROOT / "vpl", remote_path="/root/vpl")
-        .add_local_dir(ROOT / "utils", remote_path="/root/utils")
+    .add_local_dir(ROOT / "vpl", remote_path="/root/vpl")
+    .add_local_dir(ROOT / "utils", remote_path="/root/utils")
 )
+
+HIDDEN_DIM = 100
 
 
 ## This will train the reward function following the VPL algorithm
 @app.function(
-        gpu="t4",
+        gpu="a10",
         image=image,
         secrets=[modal.Secret.from_name("wandb"), modal.Secret.from_name("huggingface-secret")],
         timeout=7200,
@@ -61,20 +63,24 @@ def train_reward_model():
 
     audio_df = audio.to_polars()
     audio_df = audio_df.partition_by("audio_key", as_dict=True)
-    
+
+    print("getting dataset with context")
     dataset = get_dataset_with_context(audio_keys)
     split_dataset = dataset.train_test_split(test_size=0.1, seed=42)
 
     train_dataset = split_dataset["train"]
     eval_dataset = split_dataset["test"]
 
-    audio_encoder = AutoModelForAudioClassification.from_pretrained("facebook/wav2vec2-base-960h")
-    contexts_audio_encoder = AutoModelForAudioClassification.from_pretrained("facebook/wav2vec2-base-960h")
+    print("loading encoders")
+
+
+    audio_encoder = AutoModelForAudioClassification.from_pretrained("facebook/wav2vec2-base-960h", num_labels=int(MAX_LENGTH*SAMPLE_RATE), apply_spec_augment=False)
+    contexts_audio_encoder = AutoModelForAudioClassification.from_pretrained("facebook/wav2vec2-base-960h", num_labels=int(MAX_LENGTH*SAMPLE_RATE), apply_spec_augment=False)
 
     reward_model = RewardModel(
         encoder_embed_dim=int(MAX_LENGTH*SAMPLE_RATE),
         decoder_embed_dim=int(MAX_LENGTH*SAMPLE_RATE),
-        hidden_dim=100,
+        hidden_dim=HIDDEN_DIM,
         latent_dim=100,
         audio_encoder=audio_encoder,
         contexts_encoder=contexts_audio_encoder
@@ -91,7 +97,7 @@ def train_reward_model():
         eval_strategy="steps",
         per_device_train_batch_size=4,
         per_device_eval_batch_size=4,
-        eval_on_start=True,
+        # eval_on_start=True,
         gradient_accumulation_steps=4
     )
 
@@ -104,10 +110,11 @@ def train_reward_model():
             audios_df=audio_df,
             feature_extractor=feature_extractor,
             use_emotion2vec=False,
-            # pad_only=True,
             processor=processor
         ),
         compute_metrics=compute_metrics
     )
+
+    print("running training")
 
     trainer.train()

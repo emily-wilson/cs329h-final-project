@@ -34,10 +34,9 @@ def get_audio_array(audio_key, audios_df):
     return audio
 
 def get_audio_features(audio_key, audios_df):
-    audio_obj = audios_df[(audio_key[0],)]
-    print("audio_obj", audio_obj)
+    audio_obj = audios_df[(audio_key,)]
 
-    return audio_obj["audio_features"]
+    return torch.tensor(audio_obj["audio_features"].to_list())
 
 def get_contexts(feature, num_contexts, audios_df):
     all_chosen_contexts = feature["context_chosen_audio_keys"]
@@ -79,28 +78,22 @@ def extract_emotion2vec_features(feature_extractor, batched_features):
         extract_embedding=True
     )])
 
-def process_data_for_visualization(features, feature_extractor):
+def process_data_for_visualization(features, audio_df):
     audios_chosen = []
     audios_rejected = []
-    annotators = []
+    annotators = features["annotator"]
 
-    for feature in features:
-        audios_chosen.append(get_audio_array(feature["chosen_audio_key"]))
-        audios_rejected.append(get_audio_array(feature["rejected_audio_key"]))
-        annotators.append(feature["annotator"])
+    chosen_keys = features["chosen_audio_key"]
+    rejected_keys = features["rejected_audio_key"]
 
-
-    chosen_input_np = [a.cpu().numpy() for a in audios_chosen]
-    rejected_input_np = [a.cpu().numpy() for a in audios_rejected]
-
-    embeddings_chosen = extract_emotion2vec_features(feature_extractor, chosen_input_np)
-    embeddings_rejected = extract_emotion2vec_features(feature_extractor, rejected_input_np)
+    for i in range(len(chosen_keys)):
+        audios_chosen.append(get_audio_features(chosen_keys[i][0], audio_df))
+        audios_rejected.append(get_audio_features(rejected_keys[i][0], audio_df))
     
     return {
-        "chosen_input_ids": embeddings_chosen,
-        "rejected_input_ids": embeddings_rejected,
+        "chosen_features": audios_chosen,
+        "rejected_features": audios_rejected,
         "annotator": annotators,
-        "sr": SAMPLE_RATE
     }
 
 def extract_audio_features(audio_data, feature_extractor):
@@ -123,7 +116,6 @@ def select_contexts(features, num_contexts):
   audios_chosen = []
   audios_rejected = []
 
-  print("num features", len(features))
   contexts_chosen = features["context_chosen_audio_keys"]
   contexts_rejected = features["context_rejected_audio_keys"]
   audio_chosen_keys = features["chosen_audio_key"]
@@ -131,7 +123,6 @@ def select_contexts(features, num_contexts):
 
   for i in range(len(contexts_chosen)):
     chosen_contexts, rejected_contexts = get_contexts_spread(contexts_chosen[i], contexts_rejected[i], audio_chosen_keys[i], audio_rejected_keys[i], num_contexts)
-    print("chosen contexts", chosen_contexts)
 
     if chosen_contexts is None or rejected_contexts is None:
       continue
@@ -144,8 +135,8 @@ def select_contexts(features, num_contexts):
   return {
     "context_chosen_audio_keys": contexts_chosen_list,
     "context_rejected_audio_keys": contexts_rejected_list,
-    "chosen_audio_key": audio_chosen_keys,
-    "rejected_audio_key": audio_rejected_keys,
+    "chosen_audio_key": audios_chosen,
+    "rejected_audio_key": audios_rejected,
     "sr": SAMPLE_RATE
   }
 
@@ -160,23 +151,21 @@ def process_data_for_steerable_inference(features, audio_df):
     audio_rejected_keys = features["rejected_audio_key"]
     contexts_chosen = features["context_chosen_audio_keys"]
     contexts_rejected = features["context_rejected_audio_keys"]
-    for i in range(len(audio_chosen_keys)):
-        audio_features_chosen.append(get_audio_features(audio_chosen_keys[i], audio_df))
-        audio_features_rejected.append(get_audio_features(audio_rejected_keys[i], audio_df))
 
-        context_chosen_audios = [get_audio_features(key, audio_df) for key in contexts_chosen[i]]
-        context_rejected_audios = [get_audio_features(key, audio_df) for key in contexts_rejected[i]]
+    for i in range(len(audio_chosen_keys)):
+        audio_features_chosen.append(get_audio_features(audio_chosen_keys[i][0], audio_df))
+        audio_features_rejected.append(get_audio_features(audio_rejected_keys[i][0], audio_df))
+
+        context_chosen_audios = torch.stack([get_audio_features(key, audio_df) for key in contexts_chosen[i]])
+        context_rejected_audios = torch.stack([get_audio_features(key, audio_df) for key in contexts_rejected[i]])
         context_features_chosen.append(context_chosen_audios)
         context_features_rejected.append(context_rejected_audios)
 
-    context_embeddings_chosen = torch.stack(context_features_chosen)
-    context_embeddings_rejected = torch.stack(context_features_rejected)
-
     return {
-        "chosen_input_ids": audio_features_chosen,
-        "rejected_input_ids": audio_features_rejected,
-        "context_ids_chosen": context_embeddings_chosen,
-        "context_ids_rejected": context_embeddings_rejected,
+        "chosen_features": audio_features_chosen,
+        "rejected_features": audio_features_rejected,
+        "context_features_chosen": context_features_chosen,
+        "context_features_rejected": context_features_rejected,
         "sr": SAMPLE_RATE
     }
 
@@ -281,6 +270,7 @@ class DataCollator:
             else:
                 chosen_features = self.__extract_features(context_chosen_np[i])
                 features_rejected = self.__extract_features(context_rejected_np[i])
+                print("chosen features shape: ", chosen_features["input_values"].shape)
                 context_embeddings_chosen.append(
                     chosen_features["input_values"]
                 )
@@ -393,14 +383,19 @@ def get_dataset_with_context(audio_keys: set[str], num_contexts = 2, split="trai
 
         return df.with_columns(
             context_chosen_audio_keys = pl.lit(chosen_audios),
-            context_rejected_audio_keys = pl.lit(rejected_audios)
+            n_contexts_chosen = len(chosen_audios),
+            context_rejected_audio_keys = pl.lit(rejected_audios),
+            n_contexts_rejected = len(rejected_audios)
         )
 
     responses_df = [process_annotator(a) for a in responses_df]
 
-    return Dataset.from_polars(pl.concat(responses_df))
+    responses = Dataset.from_polars(pl.concat(responses_df))
+    responses = responses.filter(lambda r: r["n_contexts_chosen"] >= num_contexts and r["n_contexts_rejected"] > num_contexts)
 
-def get_randomly_sampled_annotators_data(audio_keys: set[str], num_annotators = 9):
+    return responses
+
+def get_responses_for_visualization_dataset(audio_keys: set[str], num_annotators = 9):
     responses = load_dataset(
         "emilymcf/tts-human-preferences-joined",
         split="train",
@@ -419,14 +414,14 @@ def get_randomly_sampled_annotators_data(audio_keys: set[str], num_annotators = 
             rejected_audio_key = pl.col("audio_b_key") if chosen == "a" else pl.col("audio_a_key")
         )
 
-    responses_df = responses_df.partition_by("annotator")
-    responses_df = random.sample(responses_df, num_annotators)
-    responses_df = pl.concat(responses_df)
+    # responses_df = responses_df.partition_by("annotator")
+    # responses_df = random.sample(responses_df, num_annotators)
+    # responses_df = pl.concat(responses_df)
 
     responses_df = responses_df.partition_by("chosen", as_dict=True)
     responses_df = pl.concat([fill_audios(responses_df[("a",)], "a"), fill_audios(responses_df[("b", )], "b")])
 
-    return Dataset.from_polars(pl.concat(responses_df))
+    return Dataset.from_polars(responses_df)
 
 @app.function(
         image=image,

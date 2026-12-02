@@ -3,5 +3,3 @@ __pycache__
 wandb
 
 *.DS_Store
-
-*.ipynb

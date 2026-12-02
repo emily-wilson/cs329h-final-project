@@ -26,6 +26,8 @@ image = (
     .add_local_dir(ROOT / "utils", remote_path="/root/utils")
 )
 
+NUM_CONTEXTS = 2
+
 def get_feature_extractor(use_emotion2vec: bool = True):
     if not use_emotion2vec:
         return Wav2Vec2FeatureExtractor(sampling_rate=16_000, padding_value=-1)
@@ -37,7 +39,7 @@ def get_feature_extractor(use_emotion2vec: bool = True):
     )
 
 @app.function(
-        gpu="t4",
+        gpu="a10",
         image=image,
         secrets=[modal.Secret.from_name("wandb"), modal.Secret.from_name("huggingface-secret")],
         timeout=7200,
@@ -46,11 +48,9 @@ def get_feature_extractor(use_emotion2vec: bool = True):
     ) 
 def run_training():
     run_config = {
-        "tokenizer": "emotion2vec",
         "distance": "cosine_similarity",
-        "n_contexts": "2"
+        "n_contexts": str(NUM_CONTEXTS)
     }
-    wandb.init(config=run_config)
     
     print("constructing feature extractor")
     feature_extractor = get_feature_extractor()
@@ -81,9 +81,12 @@ def run_training():
     train_dataset = split_dataset["train"]
     eval_dataset = split_dataset["test"]
 
-    fns = eval_dataset.map(get_alignment_scores, batched=True, batch_size=4, fn_kwargs={"num_contexts": 2, "audio_df": audio_df})
+    fns = eval_dataset.map(get_alignment_scores, batched=True, batch_size=4, fn_kwargs={"num_contexts": NUM_CONTEXTS, "audio_df": audio_df, "batch_size": 4})
 
     print(f"fns: {fns}")
 
-    acc = accuracy(fns[:, 0], fns[:, 1])
-    print(acc)
+    print("fns chosen: ", fns["fns_chosen"])
+
+    acc = accuracy(fns["fns_chosen"][:], fns["fns_rejected"][:])
+    print("run config: ", run_config)
+    print("prediction accuracy w 2 context values: ", acc)
