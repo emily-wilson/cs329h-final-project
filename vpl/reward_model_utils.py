@@ -4,6 +4,28 @@ import torch.nn.functional as F
 from utils.data_utils import MAX_LENGTH, SAMPLE_RATE
 from transformers import Trainer
 import math
+from utils.metric_utils import accuracy
+
+def per_sample_loss(rewards_chosen, rewards_rejected):
+    return -nn.functional.logsigmoid(rewards_chosen - rewards_rejected)
+
+def loss_fn(rewards_chosen, rewards_rejected):
+    return torch.mean(per_sample_loss(rewards_chosen, rewards_rejected))
+
+def compute_loss(eval_preds):
+    print("eval preds", eval_preds)
+    rewards_chosen, rewards_rejected, mean, log_var, z = eval_preds.predictions
+
+    rewards_chosen = torch.from_numpy(rewards_chosen)
+    rewards_rejected = torch.from_numpy(rewards_rejected)
+
+    loss_val = loss_fn(rewards_chosen, rewards_rejected)
+    acc = accuracy(rewards_chosen, rewards_rejected)
+
+    return {
+        "accuracy": acc.item(),
+        "loss_val": loss_val.item(),
+    }
 
 class PairEncoder(nn.Module):
     """
@@ -167,15 +189,7 @@ class RewardModel(nn.Module):
         return reward_chosen, reward_rejected, mean, log_var, z
 
 class RewardTrainer(Trainer):
-    @classmethod
-    def per_sample_loss(cls, rewards_chosen, rewards_rejected):
-        return -nn.functional.logsigmoid(rewards_chosen - rewards_rejected)
-
-    def loss(self, rewards_chosen, rewards_rejected):
-        return torch.mean(self.per_sample_loss(rewards_chosen, rewards_rejected))
-    
     def get_context_embeddings(self, model, input_ids, attention_mask):
-        print("input ids shape: ", input_ids.shape)
         result = model.contexts_encoder(
             input_values=torch.squeeze(input_ids),
             attention_mask=attention_mask,
@@ -187,8 +201,6 @@ class RewardTrainer(Trainer):
         frame_mask = model.contexts_encoder._get_feature_vector_attention_mask(
             last_hidden_state.shape[1], attention_mask
         ).float()   
-
-        print("last_hidden_state shape", last_hidden_state.shape)
 
         weights_for_non_padding = frame_mask * torch.arange(
             start=1, end=last_hidden_state.shape[1] + 1
@@ -238,8 +250,6 @@ class RewardTrainer(Trainer):
         attention_mask_rejected = attention_mask_rejected.reshape((B*C, len_sequence))
 
         with torch.no_grad():
-            print("input ids chosen shape:", input_ids_chosen.shape)
-            print("attention mask shape: ", attention_mask_chosen.shape)
             contexts_embeddings_chosen = self.get_context_embeddings(model, input_ids_chosen, attention_mask_chosen)
             contexts_embeddings_rejected = self.get_context_embeddings(model, input_ids_rejected, attention_mask_rejected)
         
@@ -254,7 +264,7 @@ class RewardTrainer(Trainer):
             attention_mask_rejected=inputs["attention_mask_rejected"],
         )
 
-        reproduction_loss = self.loss(rewards_chosen, rewards_rejected)
+        reproduction_loss = loss_fn(rewards_chosen, rewards_rejected)
         # if self.kl_loss_weight == 0:
         loss = reproduction_loss
         accuracy = torch.mean((rewards_chosen > rewards_rejected).float())

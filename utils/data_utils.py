@@ -137,7 +137,6 @@ def select_contexts(features, num_contexts):
     "context_rejected_audio_keys": contexts_rejected_list,
     "chosen_audio_key": audios_chosen,
     "rejected_audio_key": audios_rejected,
-    "sr": SAMPLE_RATE
   }
 
 def process_data_for_steerable_inference(features, audio_df):
@@ -156,8 +155,11 @@ def process_data_for_steerable_inference(features, audio_df):
         audio_features_chosen.append(get_audio_features(audio_chosen_keys[i][0], audio_df))
         audio_features_rejected.append(get_audio_features(audio_rejected_keys[i][0], audio_df))
 
-        context_chosen_audios = torch.stack([get_audio_features(key, audio_df) for key in contexts_chosen[i]])
-        context_rejected_audios = torch.stack([get_audio_features(key, audio_df) for key in contexts_rejected[i]])
+        context_chosen_keys = [key[0] if isinstance(key, list) else key for key in contexts_chosen[i]]
+        context_rejected_keys = [key[0] if isinstance(key, list) else key for key in contexts_rejected[i]]
+
+        context_chosen_audios = torch.stack([get_audio_features(key, audio_df) for key in context_chosen_keys])
+        context_rejected_audios = torch.stack([get_audio_features(key, audio_df) for key in context_rejected_keys])
         context_features_chosen.append(context_chosen_audios)
         context_features_rejected.append(context_rejected_audios)
 
@@ -270,7 +272,7 @@ class DataCollator:
             else:
                 chosen_features = self.__extract_features(context_chosen_np[i])
                 features_rejected = self.__extract_features(context_rejected_np[i])
-                print("chosen features shape: ", chosen_features["input_values"].shape)
+
                 context_embeddings_chosen.append(
                     chosen_features["input_values"]
                 )
@@ -301,7 +303,8 @@ class DataCollator:
             "contexts_attention_mask_chosen": context_attention_masks_chosen,
             "contexts_attention_mask_rejected": context_attention_masks_rejected,
             "seq_start_end": seq_start_end,
-            "sr": SAMPLE_RATE
+            "sr": SAMPLE_RATE,
+            "return_loss": True
         }
 
 def build_filled_dataset(split="train"):
@@ -391,7 +394,7 @@ def get_dataset_with_context(audio_keys: set[str], num_contexts = 2, split="trai
     responses_df = [process_annotator(a) for a in responses_df]
 
     responses = Dataset.from_polars(pl.concat(responses_df))
-    responses = responses.filter(lambda r: r["n_contexts_chosen"] >= num_contexts and r["n_contexts_rejected"] > num_contexts)
+    responses = responses.filter(lambda r: r["n_contexts_chosen"] >= num_contexts and r["n_contexts_rejected"] >= num_contexts)
 
     return responses
 

@@ -1,15 +1,15 @@
 from pathlib import Path
 
-from datasets import load_dataset, Audio
+from datasets import load_dataset
 from transformers import Wav2Vec2FeatureExtractor
 from utils.data_utils import MAX_LENGTH, get_dataset_with_context, extract_audio_features
 from modelscope.pipelines import pipeline
 from modelscope.utils.constant import Tasks
-from steerable.steerable_utils import get_alignment_scores
+from steerable.steerable_utils import get_alignment_scores, get_and_filter_contexts
 from utils.metric_utils import accuracy
+import torch
 
 import modal
-import wandb
 
 from pathlib import Path
 
@@ -26,7 +26,7 @@ image = (
     .add_local_dir(ROOT / "utils", remote_path="/root/utils")
 )
 
-NUM_CONTEXTS = 2
+NUM_CONTEXTS = 1
 
 def get_feature_extractor(use_emotion2vec: bool = True):
     if not use_emotion2vec:
@@ -48,7 +48,7 @@ def get_feature_extractor(use_emotion2vec: bool = True):
     ) 
 def run_training():
     run_config = {
-        "distance": "cosine_similarity",
+        "distance": "l2_norm",
         "n_contexts": str(NUM_CONTEXTS)
     }
     
@@ -75,18 +75,23 @@ def run_training():
     audio_keys = set([a["audio_key"] for a in audio if a["duration_seconds"] <= MAX_LENGTH])
     
     print("loading dataset")
-    dataset = get_dataset_with_context(audio_keys)
+    dataset = get_dataset_with_context(audio_keys, NUM_CONTEXTS)
     split_dataset = dataset.train_test_split(test_size=0.1, seed=42)
 
     train_dataset = split_dataset["train"]
     eval_dataset = split_dataset["test"]
 
-    fns = eval_dataset.map(get_alignment_scores, batched=True, batch_size=4, fn_kwargs={"num_contexts": NUM_CONTEXTS, "audio_df": audio_df, "batch_size": 4})
+    eval_dataset = eval_dataset.map(get_and_filter_contexts, batched=True, batch_size=4, fn_kwargs={"num_contexts": NUM_CONTEXTS})
+
+    fns = eval_dataset.map(get_alignment_scores, batched=True, batch_size=4, fn_kwargs={"audio_df": audio_df})
 
     print(f"fns: {fns}")
 
     print("fns chosen: ", fns["fns_chosen"])
 
-    acc = accuracy(fns["fns_chosen"][:], fns["fns_rejected"][:])
+    fns_chosen = torch.tensor(list(fns["fns_chosen"]))
+    fns_rejected = torch.tensor(list(fns["fns_rejected"]))
+
+    acc = accuracy(fns_chosen, fns_rejected)
     print("run config: ", run_config)
-    print("prediction accuracy w 2 context values: ", acc)
+    print("prediction accuracy: ", acc)
