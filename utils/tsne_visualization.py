@@ -1,13 +1,9 @@
 from pathlib import Path
 
-from datasets import load_dataset, Audio
+from datasets import load_dataset
 from utils.data_utils import MAX_LENGTH, get_responses_for_visualization_dataset, process_data_for_visualization, extract_audio_features
 from modelscope.pipelines import pipeline
 from modelscope.utils.constant import Tasks
-
-from sklearn.manifold import TSNE
-import matplotlib.pyplot as plt
-import seaborn as sns
 
 import modal
 
@@ -48,7 +44,7 @@ def run_visualization():
         num_proc=4
     )
     print("filtering audios by duration")
-    audio = audio.filter(lambda a: a["duration_seconds"] <= MAX_LENGTH, input_columns=["duration_seconds"])
+    audio = audio.filter(lambda a: a <= MAX_LENGTH, input_columns=["duration_seconds"])
 
     audio_keys = set(audio["audio_key"])
     
@@ -65,4 +61,4 @@ def run_visualization():
     dataset = dataset.map(process_data_for_visualization, batched=True, batch_size=8, fn_kwargs={"audio_df": audio_df})
     print(dataset)
 
-    dataset.push_to_hub("emilymcf/randomly-sampled-data-for-tsne")
+    dataset.push_to_hub("emilymcf/randomly-sampled-data-for-tsne-feats-w-category")

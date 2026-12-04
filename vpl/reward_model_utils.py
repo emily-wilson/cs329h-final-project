@@ -5,6 +5,9 @@ from utils.data_utils import MAX_LENGTH, SAMPLE_RATE
 from transformers import Trainer
 import math
 from utils.metric_utils import accuracy
+from huggingface_hub import PyTorchModelHubMixin
+
+## Model implementation is from https://github.com/WEIRDLabUW/vpl_llm. This is the implementation of the VPL paper cited in the report.
 
 def per_sample_loss(rewards_chosen, rewards_rejected):
     return -nn.functional.logsigmoid(rewards_chosen - rewards_rejected)
@@ -13,7 +16,6 @@ def loss_fn(rewards_chosen, rewards_rejected):
     return torch.mean(per_sample_loss(rewards_chosen, rewards_rejected))
 
 def compute_loss(eval_preds):
-    print("eval preds", eval_preds)
     rewards_chosen, rewards_rejected, mean, log_var, z = eval_preds.predictions
 
     rewards_chosen = torch.from_numpy(rewards_chosen)
@@ -89,7 +91,7 @@ class SequenceEncoder(nn.Module):
     ):  # (C_1+C_2+...+C_n, D), [(0, C_1), (C_1, C_1+C_2), ..., (C_1+...+C_n-1, C_1+...+C_n)]
         outputs = []
         for start, end in seq_start_end:
-            context = sequences[start:end].reshape((2, self.input_dim))  # C_i x D
+            context = sequences[start:end].reshape((end - start, self.input_dim))  # C_i x D
             q = self.w_q(context)
             k = self.w_k(context)
             attention_scores = torch.matmul(
@@ -106,15 +108,16 @@ class SequenceEncoder(nn.Module):
         log_var = self.layer_norm(self.log_var_layer(outputs))
         return mean, log_var
 
-class RewardModel(nn.Module):
+class RewardModel(
+    nn.Module,
+    PyTorchModelHubMixin, 
+):
     def __init__(
         self,
         encoder_embed_dim,
         decoder_embed_dim,
         hidden_dim,
         latent_dim,
-        audio_encoder,
-        contexts_encoder,
         fixed_contexts=False,
         fixed_llm_embeddings=False,
         use_causal_lm=False,
@@ -123,8 +126,6 @@ class RewardModel(nn.Module):
         concat_chosen_rejected=False
     ):
         super(RewardModel, self).__init__()
-        self.audio_encoder = audio_encoder
-        self.contexts_encoder = contexts_encoder
         self.pair_encoder = PairEncoder(2*encoder_embed_dim, hidden_dim, latent_dim)
         self.sequence_encoder = SequenceEncoder(latent_dim, latent_dim)
         self.decoder = Decoder(decoder_embed_dim + latent_dim, hidden_dim)
@@ -162,10 +163,6 @@ class RewardModel(nn.Module):
         context_ids_chosen,
         context_ids_rejected,
         seq_start_end,
-        attention_mask_chosen = None,
-        attention_mask_rejected = None,
-        contexts_attention_mask_chosen = None,
-        contexts_attention_mask_rejected = None,
         sr = SAMPLE_RATE
     ):
         if len(context_ids_chosen.shape) == 3:
@@ -189,70 +186,17 @@ class RewardModel(nn.Module):
         return reward_chosen, reward_rejected, mean, log_var, z
 
 class RewardTrainer(Trainer):
-    def get_context_embeddings(self, model, input_ids, attention_mask):
-        result = model.contexts_encoder(
-            input_values=torch.squeeze(input_ids),
-            attention_mask=attention_mask,
-            output_hidden_states=True,
-        )
-
-        last_hidden_state = result.hidden_states[-1]
-
-        frame_mask = model.contexts_encoder._get_feature_vector_attention_mask(
-            last_hidden_state.shape[1], attention_mask
-        ).float()   
-
-        weights_for_non_padding = frame_mask * torch.arange(
-            start=1, end=last_hidden_state.shape[1] + 1
-        ).unsqueeze(0).to(attention_mask.device).float()
-        sum_embeddings = torch.sum(last_hidden_state * weights_for_non_padding.unsqueeze(-1),
-                                    dim=1)
-        num_of_none_padding_tokens = torch.sum(weights_for_non_padding, dim=-1).unsqueeze(-1)
-        return sum_embeddings / num_of_none_padding_tokens
-
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
-        batch_size = inputs["chosen_input_ids"].shape[0]
+        embeddings_chosen = inputs["chosen_input_ids"]
+        embeddings_rejected = inputs["rejected_input_ids"]
 
-        embeddings = model.audio_encoder(
-            input_values=torch.concatenate(
-                [
-                    inputs["chosen_input_ids"],
-                    inputs["rejected_input_ids"],
-                ],
-                dim=0,
-            ),
-            attention_mask=torch.concatenate(
-                [
-                    inputs["attention_mask_chosen"],
-                    inputs["attention_mask_rejected"],
-                ],
-                dim=0,
-            ),
-        )[0]
-        embeddings_chosen = embeddings[:batch_size]
-        embeddings_rejected = embeddings[batch_size:]
+        contexts_embeddings_chosen = inputs["context_ids_chosen"]
+        B, C, len_sequence = contexts_embeddings_chosen.shape
+        contexts_embeddings_chosen = contexts_embeddings_chosen.reshape((B*C, len_sequence))
 
-        embeddings_chosen = embeddings[:batch_size]
-        embeddings_rejected = embeddings[batch_size:]
+        contexts_embeddings_rejected = inputs["context_ids_rejected"]
+        contexts_embeddings_rejected = contexts_embeddings_rejected.reshape((B*C, len_sequence))
 
-        input_ids_chosen = inputs["context_ids_chosen"]
-        B, C, len_sequence = input_ids_chosen.shape
-        input_ids_chosen = input_ids_chosen.reshape((B*C, len_sequence))
-
-        ## TODO: make sure padding returns attention mask or make attention mask
-        attention_mask_chosen = inputs["contexts_attention_mask_chosen"]
-        attention_mask_chosen = attention_mask_chosen.reshape((B*C, len_sequence))
-
-        input_ids_rejected = inputs["context_ids_rejected"]
-        input_ids_rejected = input_ids_rejected.reshape((B*C, len_sequence))
-
-        attention_mask_rejected = inputs["contexts_attention_mask_rejected"]
-        attention_mask_rejected = attention_mask_rejected.reshape((B*C, len_sequence))
-
-        with torch.no_grad():
-            contexts_embeddings_chosen = self.get_context_embeddings(model, input_ids_chosen, attention_mask_chosen)
-            contexts_embeddings_rejected = self.get_context_embeddings(model, input_ids_rejected, attention_mask_rejected)
-        
         seq_start_end = inputs["seq_start_end"]
         rewards_chosen, rewards_rejected, mean, log_var, z = model(
             embeddings_chosen,
@@ -260,15 +204,13 @@ class RewardTrainer(Trainer):
             contexts_embeddings_chosen,
             contexts_embeddings_rejected,
             seq_start_end,
-            attention_mask_chosen=inputs["attention_mask_chosen"],
-            attention_mask_rejected=inputs["attention_mask_rejected"],
         )
 
         reproduction_loss = loss_fn(rewards_chosen, rewards_rejected)
-        # if self.kl_loss_weight == 0:
+
         loss = reproduction_loss
         accuracy = torch.mean((rewards_chosen > rewards_rejected).float())
-        if not return_outputs:
+        if not return_outputs and self.state.global_step % self.args.logging_steps == 0:
             self.log(
                 {
                     "train_recon_loss": reproduction_loss.mean().item(),
@@ -281,39 +223,6 @@ class RewardTrainer(Trainer):
                     "log_var": log_var.mean().item()
                 }
             )
-        # else:
-        #     kld = -0.5 * torch.sum(1 + log_var - mean.pow(2) - log_var.exp(), dim=1).mean()
-
-        #     kld = self.kl_loss_weight * kld
-        #     loss = reproduction_loss + kld
-        #     accuracy = torch.mean((rewards_chosen > rewards_rejected).float())
-        #     print(
-        #         {
-        #             "train_recon_loss": reproduction_loss.mean().item(),
-        #             "train_kld": kld.mean().item(),
-        #             "train_accuracy": accuracy.mean().item(),
-        #             "rewards_chosen": rewards_chosen.mean().item(),
-        #             "rewards_rejected": rewards_rejected.mean().item(),
-        #             "embeddings_chosen": embeddings_chosen.mean().item(),
-        #             "embeddings_rejected": embeddings_rejected.mean().item(),
-        #             "mean": mean.mean().item(),
-        #             "log_var": log_var.mean().item()
-        #         }
-        #     )
-        #     if not return_outputs:
-        #         self.log(
-        #             {
-        #                 "train_recon_loss": reproduction_loss.mean().item(),
-        #                 "train_kld": kld.mean().item(),
-        #                 "train_accuracy": accuracy.mean().item(),
-        #                 "rewards_chosen": rewards_chosen.mean().item(),
-        #                 "rewards_rejected": rewards_rejected.mean().item(),
-        #                 "embeddings_chosen": embeddings_chosen.mean().item(),
-        #                 "embeddings_rejected": embeddings_rejected.mean().item(),
-        #                 "mean": mean.mean().item(),
-        #                 "log_var": log_var.mean().item()
-        #             }
-        #         )
         
         if return_outputs:
             return loss, {

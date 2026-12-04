@@ -38,7 +38,6 @@ def get_alignment_scores(
         fns.append(torch.tensor([chosen_fn, rejected_fn]))
 
     fns = torch.stack(fns)
-    print("fns ", fns)
 
     return {
         "fns_chosen": fns[:, 0].flatten(),
